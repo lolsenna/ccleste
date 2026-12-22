@@ -1,0 +1,206 @@
+<!doctype html>
+<meta charset="utf-8"><title>ccleste map editor</title>
+<style>
+:root{--bg:#1d2b53;--panel:#fff1e8;--ink:#1d2b53;--hot:#ff004d;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:grid;grid-template-columns:290px 1fr;background:var(--bg);color:var(--ink);font:13px/1.4 "Trebuchet MS",sans-serif}
+aside{background:var(--panel);padding:12px;overflow:auto;border-right:4px solid var(--hot)}
+main{overflow:auto}
+h1{font-size:18px;margin:0 0 8px}
+fieldset{border:0;border-top:2px solid #c2c3c7;margin:10px 0 0;padding:8px 0 0}
+label{display:block;margin:3px 0}
+button,select,input[type=number]{font:inherit;padding:3px 7px}
+select{width:100%}
+input[type=number]{width:60px}
+canvas{display:block;image-rendering:pixelated;cursor:crosshair}
+#atlas{width:256px;background:#000}
+#info{min-height:4.2em;margin-top:8px}
+:focus-visible{outline:2px solid var(--hot)}
+</style>
+<aside>
+<h1>ccleste map editor</h1>
+<label>Open tilemap.h <input type="file" id="open" accept=".h"></label>
+<button id="save" disabled>Save tilemap.h</button>
+<button id="undo">Undo</button> <button id="redo">Redo</button>
+<div id="info" role="status">Open your tilemap.h to start.</div>
+<fieldset><label>Tool <select id="tool"><option value="paint">Paint (drag)</option><option value="rect">Fill rectangle (drag)</option><option value="pick">Pick from map</option></select></label>
+Right-click also picks.</fieldset>
+<fieldset>Paint changes only the ticked parts.
+<label><input type="checkbox" id="useTile" checked> Picture: atlas <input type="number" id="atlasId" value="0" min="0" max="255"></label>
+<canvas id="atlas" aria-label="Atlas: click a tile"></canvas>
+<label>Use another image for this atlas <input type="file" id="img" accept="image/*"></label>
+<label><input type="checkbox" id="useEnt" checked> Entity</label><select id="ent" aria-label="Entity"></select>
+<label>Zip mover travel, in tiles: x <input type="number" id="dx" value="4" min="-128" max="127"> y <input type="number" id="dy" value="0" min="-128" max="127"></label>
+<label><input type="checkbox" id="useLay" checked> Draw layer</label><select id="lay" aria-label="Draw layer"></select>
+</fieldset>
+<fieldset><label>Zoom <select id="zoom"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label>
+<label>Jump to room <select id="room"></select></label>
+<label><input type="checkbox" id="overlay" checked> Show entities</label></fieldset>
+</aside>
+<main id="view"><canvas id="map"></canvas></main>
+<script>
+const W=128,H=64,$=id=>document.getElementById(id);
+const ENT="EMPTY SOLID ICE ONE_WAY SPIKE_UP SPIKE_DOWN SPIKE_LEFT SPIKE_RIGHT PLAYER_SPAWN CRUMBLE FAKE_WALL SPRING BALLOON STRAWBERRY FLY_STRAWBERRY KEY CHEST PLATFORM_LEFT PLATFORM_RIGHT MESSAGE BIG_CHEST FLAG ZIP_MOVER".split(" ");
+const LAY="NONE BACKGROUND TERRAIN FOREGROUND".split(" ");
+const TAG=["","■","ice","1way","▲","▼","◀","▶","start","crmb","fake","sprg","ball","berry","wing","key","chst","←plat","plat→","msg","big","flag","zip"];
+// field shifts, matching tile.h
+const S={atlas:56n,x:48n,y:40n,ent:32n,lay:24n};
+const get=(c,f)=>Number(c>>S[f]&255n);
+const set=(c,f,v)=>c&~(255n<<S[f])|BigInt(v)<<S[f];
+
+let cells=null,atlases={},undo=[],redo=[],stroke=null,start=null,hover=null,dirty=false;
+
+function parse(text){
+  const m=text.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g,"").match(/tilemap_data\s*\[[^\]]*\]\s*=\s*\{([\s\S]*?)\}/);
+  if(!m) throw Error("No tilemap_data array found.");
+  const num=s=>{s=s.trim();
+    if(s.startsWith("ENT_"))s=ENT.indexOf(s.slice(4));
+    else if(s.startsWith("LAYER_"))s=LAY.indexOf(s.slice(6));
+    const n=BigInt(s); if(n<0n) throw Error("Unknown name in TILE_MAKE."); return n;};
+  const out=(m[1].match(/TILE_MAKE\s*\([^)]*\)|0x[0-9a-f]+|\d+/gi)||[]).map(t=>{
+    if(!t.startsWith("TILE")) return BigInt(t);
+    const a=t.slice(t.indexOf("(")+1,-1).split(",").map(num);
+    return a[0]<<56n|a[1]<<48n|a[2]<<40n|a[3]<<32n|a[4]<<24n;});
+  if(!out.length||out.length>W*H||out.some(c=>c<256n&&c!==0n))
+    throw Error("This isn't a uint64 tilemap. Use convert_tilemap.py on old maps first.");
+  while(out.length<W*H) out.push(0n);
+  return out;
+}
+function serialize(c){
+  let s="/* 128x64 cells, row by row. See tile.h for the format. */\n#define TILEMAP_W 128\n#define TILEMAP_H 64\n\nstatic const uint64_t tilemap_data[TILEMAP_W * TILEMAP_H] = {\n";
+  for(let y=0;y<H;y++){s+=`\t/* row ${y} */\n`;
+    for(let x=0;x<W;x+=8) s+="\t"+c.slice(y*W+x,y*W+x+8).map(v=>"0x"+v.toString(16).toUpperCase().padStart(16,"0")+"ULL,").join(" ")+"\n";}
+  return s+"};\n";
+}
+
+const map=$("map"),ctx=map.getContext("2d"),Z=()=>8*+$("zoom").value;
+function drawCell(i){
+  const c=cells[i],z=Z(),px=i%W*z,py=(i/W|0)*z,img=atlases[get(c,"atlas")],e=get(c,"ent");
+  ctx.fillStyle="#000";ctx.fillRect(px,py,z,z);
+  if(img) ctx.drawImage(img,get(c,"x")*8,get(c,"y")*8,8,8,px,py,z,z);
+  if($("overlay").checked&&e){
+    ctx.fillStyle=e<4?"#29adff55":e<8?"#ff004d77":"#ffec2766";ctx.fillRect(px,py,z,z);
+    if(z>=24){ctx.fillStyle="#fff";ctx.font=z/3+"px sans-serif";ctx.fillText(TAG[e]||e,px+1,py+z-2);}}
+  // room borders
+  ctx.fillStyle="#ff77a8";
+  if(i%16==0)ctx.fillRect(px,py,1,z);
+  if((i/W|0)%16==0)ctx.fillRect(px,py,z,1);
+}
+function draw(){
+  if(!cells)return;
+  const z=Z();map.width=W*z;map.height=H*z;ctx.imageSmoothingEnabled=false;
+  cells.forEach((_,i)=>drawCell(i));
+  drawPaths();
+}
+function drawPaths(){ // where each zip mover goes, from its top left cell
+  const z=Z(),zip=i=>get(cells[i],"ent")==22;
+  if(!$("overlay").checked)return;
+  cells.forEach((c,i)=>{
+    if(!zip(i)||(i%16&&zip(i-1))||((i/W|0)%16&&zip(i-W)))return;
+    const x=(i%W+.5)*z,y=((i/W|0)+.5)*z;
+    ctx.strokeStyle="#00e436";ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x,y);
+    ctx.lineTo(x+(Number(c>>16n&255n)<<24>>24)*z,y+(Number(c>>8n&255n)<<24>>24)*z);ctx.stroke();
+  });
+}
+function drawAtlas(){
+  const a=$("atlas"),img=atlases[+$("atlasId").value],g=a.getContext("2d");
+  a.width=img?img.width:128;a.height=img?img.height:64;
+  if(img)g.drawImage(img,0,0);
+  g.strokeStyle="#ff004d";g.strokeRect(sel.x*8+.5,sel.y*8+.5,7,7);
+}
+let sel={x:0,y:2};
+function loadImage(src,id){
+  const im=new Image();
+  im.onload=()=>{ // black is transparent in the game
+    const c=document.createElement("canvas");c.width=im.width;c.height=im.height;
+    const g=c.getContext("2d");g.drawImage(im,0,0);
+    const d=g.getImageData(0,0,c.width,c.height);
+    for(let i=0;i<d.data.length;i+=4) if(!(d.data[i]|d.data[i+1]|d.data[i+2])) d.data[i+3]=0;
+    g.putImageData(d,0,0);atlases[id]=c;drawAtlas();draw();};
+  im.src=src;
+}
+
+function put(i){
+  let c=cells[i];
+  if($("useTile").checked) c=set(set(set(c,"atlas",+$("atlasId").value),"x",sel.x),"y",sel.y);
+  if($("useEnt").checked) { c=set(c,"ent",$("ent").value);
+    c&=~0xFFFF00n; if($("ent").value==22) c|=BigInt($("dx").value&255)<<16n|BigInt($("dy").value&255)<<8n; }
+  if($("useLay").checked) c=set(c,"lay",$("lay").value);
+  if(c===cells[i])return;
+  if(!stroke.has(i))stroke.set(i,cells[i]);
+  cells[i]=c;drawCell(i);dirty=true;
+}
+function pick(i){
+  const c=cells[i];sel={x:get(c,"x"),y:get(c,"y")};
+  $("atlasId").value=get(c,"atlas");$("ent").value=get(c,"ent");$("lay").value=get(c,"lay");
+  if(get(c,"ent")==22){$("dx").value=Number(c>>16n&255n)<<24>>24;$("dy").value=Number(c>>8n&255n)<<24>>24;}
+  drawAtlas();
+}
+const at=e=>{const x=e.offsetX/Z()|0,y=e.offsetY/Z()|0;return x>=0&&y>=0&&x<W&&y<H?{x,y,i:y*W+x}:null};
+function describe(p){
+  const c=cells[p.i];
+  $("info").textContent=`Cell ${p.x}, ${p.y} (room ${p.x/16|0}, ${p.y/16|0}). Atlas ${get(c,"atlas")} at ${get(c,"x")}, ${get(c,"y")}. ${ENT[get(c,"ent")]||"unknown "+get(c,"ent")}, layer ${LAY[get(c,"lay")]||get(c,"lay")}.`;
+}
+map.oncontextmenu=e=>e.preventDefault();
+map.onpointerdown=e=>{
+  const p=at(e);if(!p)return;
+  if(e.button==2||$("tool").value=="pick")return pick(p.i);
+  if(e.button)return;
+  map.setPointerCapture(e.pointerId);stroke=new Map();start=hover=p;
+  if($("tool").value=="paint")put(p.i);
+};
+map.onpointermove=e=>{
+  const p=at(e);if(!p||!cells)return;hover=p;
+  if(stroke&&$("tool").value=="paint")put(p.i);
+  describe(p);
+  if(stroke&&$("tool").value=="rect")$("info").textContent=`Filling ${Math.abs(p.x-start.x)+1} × ${Math.abs(p.y-start.y)+1} cells.`;
+};
+map.onpointerup=map.onpointercancel=()=>{
+  if(!stroke)return;
+  if($("tool").value=="rect")
+    for(let y=Math.min(start.y,hover.y);y<=Math.max(start.y,hover.y);y++)
+      for(let x=Math.min(start.x,hover.x);x<=Math.max(start.x,hover.x);x++)put(y*W+x);
+  if(stroke.size){undo.push(stroke);redo=[];}
+  stroke=null;draw();
+};
+function step(from,to){
+  const s=from.pop();if(!s||stroke)return;
+  const back=new Map();
+  s.forEach((v,i)=>{back.set(i,cells[i]);cells[i]=v;drawCell(i);});
+  to.push(back);dirty=true;draw();
+}
+$("undo").onclick=()=>step(undo,redo);
+$("redo").onclick=()=>step(redo,undo);
+onkeydown=e=>{
+  if(!(e.ctrlKey||e.metaKey))return;
+  const k=e.key.toLowerCase();
+  if(k=="z"){e.preventDefault();e.shiftKey?step(redo,undo):step(undo,redo);}
+  if(k=="y"){e.preventDefault();step(redo,undo);}
+};
+$("atlas").onclick=e=>{
+  const a=$("atlas"),k=a.width/a.clientWidth;
+  sel={x:e.offsetX*k/8|0,y:e.offsetY*k/8|0};drawAtlas();
+};
+$("atlasId").onchange=drawAtlas;
+$("img").onchange=e=>{const f=e.target.files[0];if(f)loadImage(URL.createObjectURL(f),+$("atlasId").value);};
+$("open").onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  if(dirty&&!confirm("Discard unsaved changes?"))return;
+  try{cells=parse(await f.text());}catch(err){$("info").textContent=err.message;return;}
+  undo=[];redo=[];dirty=false;$("save").disabled=false;draw();
+  $("info").textContent="Loaded "+f.name+".";e.target.value="";
+};
+$("save").onclick=()=>{
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([serialize(cells)]));a.download="tilemap.h";a.click();
+  dirty=false;$("info").textContent="Saved tilemap.h to your downloads. Copy it into the project and rebuild.";
+};
+onbeforeunload=e=>{if(dirty)e.preventDefault();};
+ENT.forEach((n,i)=>$("ent").add(new Option(n,i)));
+LAY.forEach((n,i)=>$("lay").add(new Option(n,i)));
+$("ent").value=1;$("lay").value=2; // start as solid terrain
+for(let i=0;i<32;i++)$("room").add(new Option(`Level ${i+1} (${i%8}, ${i/8|0})`+(i==31?", title":""),i));
+$("room").onchange=e=>{const i=+e.target.value;$("view").scrollTo(i%8*16*Z(),(i/8|0)*16*Z());};
+$("zoom").onchange=$("overlay").onchange=draw;
+loadImage("data:image/bmp;base64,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AAAADAAHcAAMBwDu7u7u7u4AzMzHzAAAAAAAAAAAAAAAAA0AAAwAAAAAAAAAAAAAAABXzHfMzMfMdXd3AAB3cAAAd3AAB3dwAAcALu7u7u7iAMx8zMwAAAAAAAAAAAAAAAAA0ABgAAAAAAAAAAAAAAAAd8zMzMzMzHdwd3AAB3cAAAd3AAd3dwAHAALu7u7uIADMzMzMAAAAAAAAAAAAAAAAAAYGAAAAAAAAAAAAAAAAAHd8zMzMzMd3cMd3zMx3fMzMd3wHcHd8BwAAAAAAAAAAzMzMzAAAAAAAAAAAAAAAAAAAYAAAAAAAAAAAAAAAAAB3d8x3d8x3d3DMd3zMx3fMzMd3B3DHdwcAAAAAAAAAAMd8x8wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAd3d3d3d3d3dwAAd3AAB3cAAAd3dwAHd3AAAAAAAAAADHfMzMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFd3dVd3V3d1B3d3d3d3d3d3d3dwB3d3cAAAAAAAAAAAzMzMzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB3zMx3V3d3d3d3d3d3d3d1V3d3d3d3d3d3d3d1V3d3dVVVVVVVVVVVVVVVVQAAAFUAmZkAAwMwMAAAsAAAMDMAd3zHd3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d8x3dVVVVVVVVVUAVVVVUAAAdmAARAAAMLADAAALAAALCzAHd8x3d3d8zMx3d3fMzMd3d3d8zHd3d3d3zMd3d3zMx3VQVVVVVVVQAAVVVVAAd3dgAEQAAACwAAAO4+4AMACwB3zMd3d3zMzMzHfMzMzMd3d3zMzMx3d8fMzMd3d8zMd1VVVVVVVVAAAAVVVQAABmYAMzMAAACwAADu7uAAAAswd8zHd3fMzMzMzMzMx3zMd3d8zMx8d3fMzMzHd3fMx3dVVQBVVVUAAAAAVVUAAABVAzOzMAAAAAAADo4AAAAAsHd8zHd3zHzMzMzMzMd8zHd3d8zHd3d3d3zMd3d3fMd3VVUAVVVQAAAAAAVVAAAHZgMzMzAAAAAAAO7u4AAAADB3fMx3d8zMzMzMzMzMzMx3d3d3d3d3d3d3d3d3d3zHd1BVVVVVAAAAAAAAVQAHd3YDszMwAAAAAADuDuAAAAAAd8zMd3fMzMzMzMzMzMzMd1d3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",0);
+</script>
