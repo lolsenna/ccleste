@@ -34,3 +34,13 @@ rooms 12 to 29. Room 6 needs the thorough search (`-t`).
 * Room 11 (the big chest): the orb can be collected, two dashes clear the ledge, and one dash cannot. These
   were checked separately, because the bot cannot plan the long chest sequence by itself (use `-D` so the
   chest logic runs).
+
+## Testing the two player game
+
+| file | what it does |
+|---|---|
+| `cooptest.c` | tests of the two player core: rooms, joining, deaths, and that going back to an old state and playing it again gives the same result (`gcc -O1 -I. -DCELESTE_TEST_HOOKS -DTILEMAP_FILE='"tilemap.h"' tools/cooptest.c -o cooptest -lm`) |
+| `nettest.sh`, `nettest.c` | two copies of the game play against each other over UDP on this machine, with lag, jitter and packet loss, and the state of every frame is compared: `tools/nettest.sh <GekkoNet source> <libGekkoNet.a> 900 10 80 40` (frames, loss %, latency ms, jitter ms). Build GekkoNet with `-DNO_ASIO_BUILD=ON` |
+
+`-DCELESTE_TEST_HOOKS` adds a button (bit 6, the `T` key in the web build when `-DCELESTE_TEST_HOOKS=ON`) that sends
+a player to the next room. It must not be in a release build.

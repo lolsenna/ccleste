@@ -139,7 +139,7 @@ static void title_screen(void);
 static void load_room(int x, int y);
 static void next_room(void);
 static void psfx(int num);
-static void restart_room(void);
+static void restart_room(int pid);
 
 #define bool Celeste_P8_bool_t
 #define false 0
@@ -213,6 +213,17 @@ static inline void P8map(int mx, int my, int tx, int ty, int mw, int mh, int lay
 }
 //these values dont matter as set_rndseed should be called before init, as long as they arent both zero
 static unsigned rnd_seed_lo = 0, rnd_seed_hi = 1;
+static unsigned vrnd_lo = 0x1234, vrnd_hi = 0x5678; //only used for drawing
+static int pico8_random(int max);
+static int pico8_vrandom(int max) {
+#ifdef CELESTE_LEGACY_RNG //for testing: draw and update share one generator, like the original game
+	return pico8_random(max);
+#endif
+	if (!max) return 0;
+	vrnd_hi = ((vrnd_hi << 16) | (vrnd_hi >> 16)) + vrnd_lo;
+	vrnd_lo += vrnd_hi;
+	return vrnd_hi % (unsigned)max;
+}
 static int pico8_random(int max) { //decomp'd pico-8
 	if (!max) return 0;
 	rnd_seed_hi = ((rnd_seed_hi << 16) | (rnd_seed_hi >> 16)) + rnd_seed_lo;
@@ -245,6 +256,10 @@ static float P8rnd(float max) {
 	int n = pico8_random(max * (1<<16));
 	return (float)n / (1<<16);
 }
+static float P8vrnd(float max) {
+	int n = pico8_vrandom(max * (1<<16));
+	return (float)n / (1<<16);
+}
 static float P8sin(float x) {
 	return -sinf(x*6.2831853071796f); //https://pico-8.fandom.com/wiki/Math
 }
@@ -256,6 +271,9 @@ static float P8sin(float x) {
 #define P8flr _fix32_floor
 static _fix32 P8rnd(_fix32 max) {
 	return _fix32::from_bits(pico8_random(max.n));
+}
+static _fix32 P8vrnd(_fix32 max) {
+	return _fix32::from_bits(pico8_vrandom(max.n));
 }
 #define P8sin _fix32_sin
 #endif
@@ -275,7 +293,7 @@ static inline bool ice_at(float x,float y,float w,float h) { return ice_at(int(x
 static inline bool solid_at(float x,float y,float w,float h) { return solid_at(int(x),int(y),int(w),int(h)); }
 #endif
 
-#define MAX_OBJECTS 30
+#define MAX_OBJECTS 36
 #define FRUIT_COUNT 30
 
 ////////////////////////////////////////////////
@@ -289,27 +307,20 @@ static inline bool solid_at(float x,float y,float w,float h) { return solid_at(i
 typedef struct {float x,y;} VEC;
 typedef struct {int x,y;} VECI;
 
-static VECI room = {.x=0,.y=0};
-//static int num_objects = 0;
-static int freeze = 0;
-static int shake = 0;
-static bool will_restart = false;
-static int delay_restart = 0;
-static bool got_fruit[FRUIT_COUNT] = {false};
-static bool has_dashed = false;
-static int sfx_timer = 0;
-static bool has_key = false;
-static bool pause_player = false;
-static bool flash_bg = false;
-static int music_timer = 0;
+//the game state lives in a few places:
+// - Instance: one per level that currently has a player in it. objects, camera, screen shake and so on.
+//   a level that two players are in is one instance with two members
+// - per player: inputs, dashes, keys
+// - game wide: time, deaths, strawberries
+//everything but the background clouds and particles is in G, so that it can be rolled back as a whole
+#define MAX_PLAYERS 2
+static int inputs[MAX_PLAYERS];  //the buttons that are pressed, from outside the game state
+static int num_players = 1;
+static int view_player = 0;
+static int spawn_pid_ctx = 0;    //which player the next PLAYER_SPAWN or PLAYER object belongs to
 
-//these are originally implicit globals defined in title_screen()
-static bool new_bg = false;
-static int frames, seconds;
-static short minutes; //this variable can overflow in normal gameplay (after +500 hours)
-static int deaths, max_djump;
-static bool start_game;
-static int start_game_flash;
+static int level_index(void);
+static bool is_title(void);
 
 enum {
   k_left  = 0,
@@ -360,47 +371,6 @@ static void PRELUDE() {
 	PRELUDE_initparticles();
 }
 
-void Celeste_P8_init() { //identifiers beginning with underscores are reserved in C
-	if (!Celeste_P8_call) {
-		fprintf(stderr, "Warning: Celeste_P8_call is NULL.. have you called Celeste_P8_set_call_func()?\n");
-	}
-
-	PRELUDE();
-
-	title_screen();
-}
-
-static void title_screen() {
-	for (int i = 0; i <= 29; i++)
-		got_fruit[i] = false;
-	frames=0;
-	deaths=0;
-	max_djump=1;
-	start_game=false;
-	start_game_flash=0;
-	P8music(40,0,7);
-   
-	load_room(7,3);
-}
-
-static void begin_game() {
-	frames=0;
-	seconds=0;
-	minutes=0;
-	music_timer=0;
-	start_game=false;
-	P8music(0,0,7);
-	load_room(0,0);
-}
-
-static int level_index() {
-	return room.x%8+room.y*8;
-}
-
-static bool is_title() {
-	return level_index()==31;
-}
-
 // effects //
 /////////////
 
@@ -426,7 +396,6 @@ typedef struct {
 	VEC spd2; //used by dead particles, moved from spd
 } PARTICLE;
 static PARTICLE particles[25];
-static PARTICLE dead_particles[8];
 
 //top level init code has been moved into a function
 static void PRELUDE_initparticles() {
@@ -453,6 +422,7 @@ typedef struct {
 typedef struct {
 	bool active;
 	short id; //unique identifier for each object, incremented per object
+	unsigned char pid; //which player this is (players and player spawns only)
 
 	//inherited
 	OBJTYPE type;
@@ -517,7 +487,7 @@ typedef struct {
 	int zip_x, zip_y, zip_dx, zip_dy; //home and travel, in pixels
 	int zip_mx, zip_my;               //top left map cell
 	int zip_cols, zip_rows;
-	int zip_lift_x, zip_lift_y, zip_lift_timer, zip_rider_timer;
+	int zip_lift_x, zip_lift_y, zip_lift_timer, zip_rider_timer[MAX_PLAYERS];
 } OBJ;
 
 //OBJ function declarations fuckery
@@ -560,15 +530,130 @@ static const struct objprop OBJTYPE_prop[] = {
 
 #define OBJ_PROP(o) OBJTYPE_prop[(o)->type]
 
-static OBJ objects[MAX_OBJECTS] = {{.active = false}};
+typedef struct Instance {
+	bool used;
+	unsigned members;               //bit mask of the players in this room
+	VECI rm;
+	int frz, shk, cam_x, cam_y;
+	bool dashed, paused, flashbg, newbg;
+	int sfxt, musict;
+	int restart_delay[MAX_PLAYERS]; //counts down while a player waits to respawn
+	PARTICLE deadp[8];
+	OBJ objs[MAX_OBJECTS];
+} Instance;
+
+static struct {
+	Instance insts[MAX_PLAYERS];
+	bool got_fruit[FRUIT_COUNT];
+	int frames, seconds;
+	short minutes;                  //this variable can overflow in normal gameplay (after +500 hours)
+	int deaths;
+	int max_djump[MAX_PLAYERS];     //2 once the player has taken the orb
+	bool has_key[MAX_PLAYERS];
+	bool start_game;
+	int start_game_flash;
+	short next_id;
+	bool xfer_pending[MAX_PLAYERS]; //players that are on their way to another level
+	int xfer_level[MAX_PLAYERS];
+	unsigned rnd_lo, rnd_hi;
+} G;
+
+static Instance* cur_inst = &G.insts[0];
+#define insts G.insts
+#define got_fruit G.got_fruit
+#define frames G.frames
+#define seconds G.seconds
+#define minutes G.minutes
+#define deaths G.deaths
+#define max_djump G.max_djump
+#define has_key G.has_key
+#define start_game G.start_game
+#define start_game_flash G.start_game_flash
+//what is in the room that is being simulated or drawn
+#define room (cur_inst->rm)
+#define freeze (cur_inst->frz)
+#define shake (cur_inst->shk)
+#define has_dashed (cur_inst->dashed)
+#define pause_player (cur_inst->paused)
+#define flash_bg (cur_inst->flashbg)
+#define new_bg (cur_inst->newbg)
+#define sfx_timer (cur_inst->sfxt)
+#define music_timer (cur_inst->musict)
+#define dead_particles (cur_inst->deadp)
+#define objects (cur_inst->objs)
+
+#define PBTN(o,k) ((inputs[(o)->pid] >> (k)) & 1)
+
+static Instance* instance_of(int pid) {
+	for (int i = 0; i < MAX_PLAYERS; i++)
+		if (insts[i].used && ((insts[i].members >> pid) & 1)) return &insts[i];
+	return NULL;
+}
+
+void Celeste_P8_init_coop(int n) {
+	num_players = n < 1 ? 1 : n > MAX_PLAYERS ? MAX_PLAYERS : n;
+	if (!Celeste_P8_call) {
+		fprintf(stderr, "Warning: Celeste_P8_call is NULL.. have you called Celeste_P8_set_call_func()?\n");
+	}
+	memset(&G, 0, sizeof G);
+	cur_inst = &insts[0];
+	view_player = 0;
+	PRELUDE();
+	title_screen();
+}
+
+void Celeste_P8_init() {
+	Celeste_P8_init_coop(1);
+}
+
+static void title_screen() {
+	for (int i = 0; i <= 29; i++)
+		got_fruit[i] = false;
+	frames=0;
+	deaths=0;
+	for (int p = 0; p < MAX_PLAYERS; p++) max_djump[p]=1;
+	start_game=false;
+	start_game_flash=0;
+
+	//everybody starts on the title screen, which is the first instance
+	for (int i = 0; i < MAX_PLAYERS; i++) insts[i].used = false;
+	cur_inst = &insts[0];
+	memset(cur_inst, 0, sizeof *cur_inst);
+	cur_inst->used = true;
+	cur_inst->members = (1u << num_players) - 1;
+	P8music(40,0,7);
+   
+	load_room(7,3);
+}
+
+static void begin_game() {
+	frames=0;
+	seconds=0;
+	minutes=0;
+	music_timer=0;
+	start_game=false;
+	P8music(0,0,7);
+	load_room(0,0);
+}
+
+static int level_index(void) {
+	return room.x%8+room.y*8;
+}
+
+static bool is_title(void) {
+	return level_index()==31;
+}
+
+
 
 static void create_hair(OBJ* obj);
-static void set_hair_color(int c);
+static void set_hair_color(int c, int pid);
 static void draw_hair(OBJ* obj, int facing);
 static void unset_hair_color(void);
 static void kill_player(OBJ* obj);
 static void break_fall_floor(OBJ* obj);
 static void zip_boost(OBJ* player);
+static void player_exit(OBJ* player);
 static void draw_time(float x, float y);
 static OBJ* init_object(OBJTYPE type, float x, float y);
 static void destroy_object(OBJ* obj);
@@ -603,16 +688,19 @@ static bool OBJ_is_ice(OBJ* obj, float ox, float oy) {
 	return ice_at(obj->x+obj->hitbox.x+ox,obj->y+obj->hitbox.y+oy,obj->hitbox.w,obj->hitbox.h);
 }
 
+static bool OBJ_overlaps(OBJ* obj, OBJ* other, float ox, float oy) {
+	return other->active && other != obj && other->collideable &&
+		other->x+other->hitbox.x+other->hitbox.w > obj->x+obj->hitbox.x+ox && 
+		other->y+other->hitbox.y+other->hitbox.h > obj->y+obj->hitbox.y+oy &&
+		other->x+other->hitbox.x < obj->x+obj->hitbox.x+obj->hitbox.w+ox && 
+		other->y+other->hitbox.y < obj->y+obj->hitbox.y+obj->hitbox.h+oy;
+}
+
 static OBJ* OBJ_collide(OBJ* obj, OBJTYPE type, float ox, float oy) {
-	OBJ* other;
 	for (int i=0; i < MAX_OBJECTS; i++) {
-		other=&objects[i];
-		if (other->active && other->type == type && other != obj && other->collideable &&
-			other->x+other->hitbox.x+other->hitbox.w > obj->x+obj->hitbox.x+ox && 
-			other->y+other->hitbox.y+other->hitbox.h > obj->y+obj->hitbox.y+oy &&
-			other->x+other->hitbox.x < obj->x+obj->hitbox.x+obj->hitbox.w+ox && 
-			other->y+other->hitbox.y < obj->y+obj->hitbox.y+obj->hitbox.h+oy) {
-				return other;
+		OBJ* other=&objects[i];
+		if (other->type == type && OBJ_overlaps(obj, other, ox, oy)) {
+			return other;
 		}
 	}
 	return NULL;
@@ -680,7 +768,7 @@ static void PLAYER_init(OBJ* this) {
 	this->p_dash=false;
 	this->grace=0;
 	this->jbuffer=0;
-	this->djump=max_djump;
+	this->djump=max_djump[this->pid];
 	this->dash_time=0;
 	this->dash_effect_time=0;
 	this->dash_target=(VEC){.x=0,.y=0};
@@ -693,9 +781,12 @@ static void PLAYER_init(OBJ* this) {
 	
 static OBJ player_dummy_copy; //see below
 static void PLAYER_update(OBJ* this) {
+#ifdef CELESTE_TEST_HOOKS
+	if (inputs[this->pid] & 0x40) this->y = -10; //the tests use this to move players between rooms
+#endif
 	if (pause_player) return;
    
-	int input = P8btn(k_right) ? 1 : (P8btn(k_left) ? -1 : 0);
+	int input = PBTN(this,k_right) ? 1 : (PBTN(this,k_left) ? -1 : 0);
 
 	/*LEMON: in order to kill the player in these lines, while maintaining object slots in the same order as they would be in pico-8,
 	 *       we need to remove the object there but that shifts back the objects array which will make it so the rest of the player_update()
@@ -728,22 +819,22 @@ static void PLAYER_update(OBJ* this) {
 		init_object(OBJ_SMOKE,this->x,this->y+4);
 	}
 
-	bool jump = P8btn(k_jump) && !this->p_jump;
-	this->p_jump = P8btn(k_jump);
+	bool jump = PBTN(this,k_jump) && !this->p_jump;
+	this->p_jump = PBTN(this,k_jump);
 	if ((jump)) {
 		this->jbuffer=4;
 	} else if (this->jbuffer>0) {
 		this->jbuffer-=1;
 	}
    
-	bool dash = P8btn(k_dash) && !this->p_dash;
-	this->p_dash = P8btn(k_dash);
+	bool dash = PBTN(this,k_dash) && !this->p_dash;
+	this->p_dash = PBTN(this,k_dash);
    
 	if (on_ground) {
 		this->grace=6;
-		if (this->djump<max_djump) {
+		if (this->djump<max_djump[this->pid]) {
 			psfx(54);
-			this->djump=max_djump;
+			this->djump=max_djump[this->pid];
 		}
 	} else if (this->grace > 0) {
 		this->grace-=1;
@@ -838,7 +929,7 @@ static void PLAYER_update(OBJ* this) {
 			this->dash_time=4;
 			has_dashed=true;
 			this->dash_effect_time=10;
-			int v_input=(P8btn(k_up) ? -1 : (P8btn(k_down) ? 1 : 0));
+			int v_input=(PBTN(this,k_up) ? -1 : (PBTN(this,k_down) ? 1 : 0));
 			if (input!=0) {
 				if (v_input!=0) {
 					this->spd.x=input*d_half;
@@ -887,30 +978,28 @@ static void PLAYER_update(OBJ* this) {
 		} else {
 			this->spr=3;
 		}
-	} else if (P8btn(k_down)) {
+	} else if (PBTN(this,k_down)) {
 		this->spr=6;
-	} else if (P8btn(k_up)) {
+	} else if (PBTN(this,k_up)) {
 		this->spr=7;
-	} else if ((this->spd.x==0) || (!P8btn(k_left) && !P8btn(k_right))) {
+	} else if ((this->spd.x==0) || (!PBTN(this,k_left) && !PBTN(this,k_right))) {
 		this->spr=1;
 	} else {
 		this->spr=1+((int)this->spr_off)%4;
 	}
    
 	// next level
-	if (this->y<-4 && level_index()<30) { next_room(); }
+	if (this->y<-4 && level_index()<30) {
+		player_dummy_copy = *this; //the player object can be removed by this, like when dying
+		player_exit(this);
+		if (!this->active || this->id != player_dummy_copy.id) this = &player_dummy_copy;
+	}
    
 	// was on the ground
 	this->was_on_ground=on_ground;
 }
 static void PLAYER_draw(OBJ* this) {
-	// clamp in screen
-	if (this->x<-1 || this->x>121) { 
-		this->x=clamp(this->x,-1,121);
-		this->spd.x=0;
-	}
-   
-	set_hair_color(this->djump);
+	set_hair_color(this->djump,this->pid);
 	draw_hair(this,this->flip_x ? -1 : 1);
 	P8spr(this->spr,this->x,this->y,1,1,this->flip_x,this->flip_y);
 	unset_hair_color();
@@ -929,13 +1018,14 @@ void create_hair(OBJ* obj) {
 	}
 }
 
-static void set_hair_color(int djump) {
-	P8pal(8,(djump==1 ? 8 : (djump==2 ?(7+P8flr(((int)(((float)frames)/3.0))%2)*4) : 12)));
+static void set_hair_color(int djump, int pid) {
+	//the second player has yellow hair and purple when out of dashes
+	P8pal(8,(djump==1 ? (pid ? 10 : 8) : (djump==2 ?(7+P8flr(((int)(((float)frames)/3.0))%2)*4) : (pid ? 13 : 12))));
 }
 
 static void draw_hair(OBJ* obj, int facing) {
 	float last_x=obj->x+4-facing*2;
-	float last_y=obj->y+(P8btn(k_down) ? 4 : 3);
+	float last_y=obj->y+(PBTN(obj,k_down) ? 4 : 3);
 	HAIR* h;
 	int i = 0;
 	do {
@@ -994,13 +1084,14 @@ static void PLAYER_SPAWN_update(OBJ* this) {
 		this->spr=6;
 		if (this->delay<0) {
 			float x = this->x, y = this->y;
+			spawn_pid_ctx = this->pid;
 			destroy_object(this);
 			init_object(OBJ_PLAYER,x,y);
 		}
 	}
 }
 static void PLAYER_SPAWN_draw (OBJ* this) {
-	set_hair_color(max_djump);
+	set_hair_color(max_djump[this->pid],this->pid);
 	draw_hair(this,1);
 	P8spr(this->spr,this->x,this->y,1,1,this->flip_x,this->flip_y);
 	unset_hair_color();
@@ -1025,7 +1116,7 @@ static void SPRING_update(OBJ* this) {
 			hit->y=this->y-4;
 			hit->spd.x*=0.2;
 			hit->spd.y=-3;
-			hit->djump=max_djump;
+			hit->djump=max_djump[hit->pid];
 			this->delay=10;
 			init_object(OBJ_SMOKE,this->x,this->y);
 			 
@@ -1072,28 +1163,36 @@ static void ZIP_MOVER_init(OBJ* this) {
 	this->state=ZIP_IDLE;
 	this->delay=0;
 	this->solids=false;
-	this->zip_lift_timer=this->zip_rider_timer=0;
+	this->zip_lift_timer=0;
+	for (int p = 0; p < MAX_PLAYERS; p++) this->zip_rider_timer[p]=0;
 }
 
-//move one pixel, carrying or pushing the player
+//move one pixel, carrying or pushing the players
 static void zip_step(OBJ* this, int sx, int sy) {
-	OBJ* player = NULL;
+	bool riding[MAX_OBJECTS], overlap[MAX_OBJECTS];
 	for (int i = 0; i < MAX_OBJECTS; i++) {
-		if (objects[i].active && objects[i].type==OBJ_PLAYER) player=&objects[i];
+		OBJ* o = &objects[i];
+		riding[i] = overlap[i] = false;
+		if (o->type==OBJ_PLAYER && o->active) riding[i] = OBJ_overlaps(this, o, 0,-1);
 	}
-	bool riding = player && OBJ_check(this, OBJ_PLAYER, 0,-1);
 	this->x+=sx;
 	this->y+=sy;
-	if (!player) return;
-	bool overlap = OBJ_check(this, OBJ_PLAYER, 0,0) != 0;
-	if (!overlap && !riding) return;
-
-	this->collideable=false; //the block must not stop the player it is moving
-	if (!OBJ_is_solid(player, sx,sy)) {
-		player->x+=sx;
-		player->y+=sy;
-	} else if (overlap) {
-		kill_player(player); //crushed
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &objects[i];
+		if (o->type==OBJ_PLAYER && o->active) overlap[i] = OBJ_overlaps(this, o, 0,0);
+	}
+	this->collideable=false; //the block must not stop the players it is moving
+	short ids[MAX_OBJECTS];
+	for (int i = 0; i < MAX_OBJECTS; i++) ids[i] = objects[i].id;
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* player = &objects[i];
+		if (!(riding[i] || overlap[i]) || !player->active || player->id != ids[i] || player->type!=OBJ_PLAYER) continue;
+		if (!OBJ_is_solid(player, sx,sy)) {
+			player->x+=sx;
+			player->y+=sy;
+		} else if (overlap[i]) {
+			kill_player(player); //crushed
+		}
 	}
 	this->collideable=true;
 }
@@ -1111,14 +1210,21 @@ static void zip_dust(OBJ* this) {
 
 static void ZIP_MOVER_update(OBJ* this) {
 	if (this->zip_lift_timer>0) this->zip_lift_timer-=1;
-	if (this->zip_rider_timer>0) this->zip_rider_timer-=1;
-	if (OBJ_check(this, OBJ_PLAYER, 0,-1)) this->zip_rider_timer=6;
+	bool started=false;
+	for (int p = 0; p < MAX_PLAYERS; p++) if (this->zip_rider_timer[p]>0) this->zip_rider_timer[p]-=1;
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &objects[i];
+		if (o->type==OBJ_PLAYER && OBJ_overlaps(this, o, 0,-1)) {
+			started = true;
+			this->zip_rider_timer[o->pid]=6;
+		}
+	}
 
 	//offset is the progress through the current trip, from 0 to 1
 	float percent=0;
 	switch (this->state) {
 		case ZIP_IDLE:
-			if (this->zip_rider_timer==6) {
+			if (started) {
 				this->state=ZIP_START;
 				this->delay=3; //0.1s
 				psfx(15);
@@ -1179,10 +1285,10 @@ static void ZIP_MOVER_update(OBJ* this) {
 static void zip_boost(OBJ* player) {
 	for (int i = 0; i < MAX_OBJECTS; i++) {
 		OBJ* o = &objects[i];
-		if (o->active && o->type==OBJ_ZIP_MOVER && o->zip_rider_timer>0 && o->zip_lift_timer>0) {
+		if (o->active && o->type==OBJ_ZIP_MOVER && o->zip_rider_timer[player->pid]>0 && o->zip_lift_timer>0) {
 			player->spd.x+=clamp(o->zip_lift_x, -ZIP_BOOST_X,ZIP_BOOST_X);
 			player->spd.y+=clamp(o->zip_lift_y, -ZIP_BOOST_UP,0);
-			o->zip_rider_timer=0;
+			o->zip_rider_timer[player->pid]=0;
 			return;
 		}
 	}
@@ -1261,10 +1367,10 @@ static void BALLOON_update(OBJ* this) {
 		this->y=this->start+P8sin(this->offset)*2;
 #endif
 		OBJ* hit = OBJ_collide(this, OBJ_PLAYER, 0,0);
-		if (hit != NULL && hit->djump<max_djump) {
+		if (hit != NULL && hit->djump<max_djump[hit->pid]) {
 			psfx(6);
 			init_object(OBJ_SMOKE,this->x,this->y);
-			hit->djump=max_djump;
+			hit->djump=max_djump[hit->pid];
 			this->spr=0;
 			this->timer=60;
 		}
@@ -1365,7 +1471,7 @@ static void FRUIT_init(OBJ* this) {
 static void FRUIT_update(OBJ* this) {
 	OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,0);
 	if (hit!=NULL) {
-		hit->djump=max_djump;
+		hit->djump=max_djump[hit->pid];
 		sfx_timer=20;
 		P8sfx(13);
 		got_fruit[level_index()] = true;
@@ -1413,7 +1519,7 @@ static void FLY_FRUIT_update(OBJ* this) {
 	// collect
 	OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,0);
 	if (hit!=NULL) {
-		hit->djump=max_djump;
+		hit->djump=max_djump[hit->pid];
 		sfx_timer=20;
 		P8sfx(13);
 		got_fruit[level_index()] = true;
@@ -1498,11 +1604,13 @@ static void KEY_update(OBJ* this) {
 	if (is==10 && is!=was) {
 		this->flip_x=!this->flip_x;
 	}
-	if (OBJ_check(this, OBJ_PLAYER,0,0)) {
+	OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,0);
+	if (hit!=NULL) {
 		P8sfx(23);
 		sfx_timer=10;
+		int pid=hit->pid;
 		destroy_object(this);
-		has_key=true;
+		has_key[pid]=true;
 	}
 }
 
@@ -1515,7 +1623,9 @@ static void CHEST_init(OBJ* this) {
 	this->timer=20;
 }
 static void CHEST_update(OBJ* this) {
-	if (has_key) {
+	bool key=false;
+	for (int p=0; p<MAX_PLAYERS; p++) if ((cur_inst->members>>p)&1 && has_key[p]) key=true;
+	if (key) {
 		this->timer-=1;
 		this->x=this->start-1+P8rnd(3);
 		if (this->timer<=0) {
@@ -1539,9 +1649,11 @@ static void PLATFORM_update(OBJ* this) {
 	if (this->x<-16) { this->x=128;
 	} else if (this->x>128) { this->x=-16; }
 	if (!OBJ_check(this, OBJ_PLAYER,0,0)) {
-		OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,-1);
-		if (hit!=NULL) {
-			OBJ_move_x(hit, this->x-this->last,1);
+		for (int i=0; i < MAX_OBJECTS; i++) {
+			OBJ* hit=&objects[i];
+			if (hit->type==OBJ_PLAYER && OBJ_overlaps(this, hit, 0,-1)) {
+				OBJ_move_x(hit, this->x-this->last,1);
+			}
 		}
 	}
 	this->last=this->x;
@@ -1590,7 +1702,7 @@ static void BIG_CHEST_init(OBJ* this) {
 	this->state=0;
 	this->hitbox.w=16;
 }
-static void BIG_CHEST_draw(OBJ* this) {
+static void BIG_CHEST_late(OBJ* this) {
 	if (this->state==0) {
 		OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,8);
 		if (hit!=NULL && OBJ_is_solid(hit, 0,1)) {
@@ -1605,8 +1717,6 @@ static void BIG_CHEST_draw(OBJ* this) {
 			this->timer=60;
 			this->particle_count = 0;
 		}
-		P8spr(96,this->x,this->y,   1,1,false,false);
-		P8spr(97,this->x+8,this->y,  1,1,false,false);
 	} else if (this->state==1) {
 		this->timer-=1;
 		shake=5;
@@ -1628,8 +1738,17 @@ static void BIG_CHEST_draw(OBJ* this) {
 			pause_player=false;
 		}
 		for (int i = 0; i < this->particle_count; i++) {
+			this->particles[i].y+=this->particles[i].spd;
+		}
+	}
+}
+static void BIG_CHEST_draw(OBJ* this) {
+	if (this->state==0) {
+		P8spr(96,this->x,this->y,   1,1,false,false);
+		P8spr(97,this->x+8,this->y,  1,1,false,false);
+	} else if (this->state==1) {
+		for (int i = 0; i < this->particle_count; i++) {
 			PARTICLE* p = &this->particles[i];
-			p->y+=p->spd;
 			P8line(this->x+p->x,this->y+8-p->y,this->x+p->x,P8min(this->y+8-p->y+p->h,this->y+8),7);
 		}
 	}
@@ -1643,26 +1762,25 @@ static void ORB_init(OBJ* this) {
 	this->solids=false;
 	this->particle_count = 0;
 }
-static void ORB_draw(OBJ* this) {
+static void ORB_late(OBJ* this) {
 	this->spd.y=appr(this->spd.y,0,0.5);
 	OBJ* hit=OBJ_collide(this, OBJ_PLAYER,0,0);
-	bool destroy_self = false;
 	if (this->spd.y==0 && hit!=NULL) {
 		music_timer=45;
 		P8sfx(51);
 		freeze=10;
 		shake=10;
-		destroy_self = true; //LEMON: to avoid reading off dead object
-		max_djump=2;
+		max_djump[hit->pid]=2;
 		hit->djump=2;
+		destroy_object(this);
 	}
-   
+}
+static void ORB_draw(OBJ* this) {
 	P8spr(102,this->x,this->y,  1,1,false,false);
 	float off=(float)frames/30.f;
 	for (float i=0; i <= 7; i+=1) {
 		P8circfill(this->x+4+P8cos(off+i/8.f)*8,this->y+4+P8sin(off+i/8.f)*8,1,7);
 	}
-	if (destroy_self) destroy_object(this);
 }
 
 //flag
@@ -1675,6 +1793,13 @@ static void FLAG_init(OBJ* this) {
 		if (got_fruit[i]) {
 			this->score+=1;
 		}
+	}
+}
+static void FLAG_late(OBJ* this) {
+	if (!this->show && OBJ_check(this, OBJ_PLAYER,0,0)) {
+		P8sfx(55);
+		sfx_timer=30;
+		this->show=true;
 	}
 }
 static void FLAG_draw(OBJ* this) {
@@ -1694,10 +1819,6 @@ static void FLAG_draw(OBJ* this) {
 			snprintf(str, sizeof(str), "deaths:%i", deaths);
 			P8print(str,48,24,7);
 		}
-	} else if (OBJ_check(this, OBJ_PLAYER,0,0)) {
-		P8sfx(55);
-		sfx_timer=30;
-		this->show=true;
 	}
 }
 
@@ -1705,11 +1826,14 @@ static void FLAG_draw(OBJ* this) {
 static void ROOM_TITLE_init(OBJ* this) {
 	this->delay=5;
 }
-static void ROOM_TITLE_draw(OBJ* this) {
+static void ROOM_TITLE_late(OBJ* this) {
 	this->delay-=1;
 	if (this->delay<-30) {
 		destroy_object(this);
-	} else if (this->delay<0) {
+	}
+}
+static void ROOM_TITLE_draw(OBJ* this) {
+	if (this->delay<0 && this->delay>=-30) {
 		P8rectfill(24,58,104,70,0);
 		//rect(26,64-10,102,64+10,7)
 		//print("//-",31,64-2,13)
@@ -1752,8 +1876,8 @@ static OBJ* init_object(OBJTYPE type, float x, float y) {
 		return NULL;
 	}
 	obj->active = true;
-	static short next_id = 0;
-	obj->id = next_id++;
+	obj->id = G.next_id++;
+	obj->pid = (type==OBJ_PLAYER || type==OBJ_PLAYER_SPAWN) ? spawn_pid_ctx : 0;
 
 	obj->type = type;
 	obj->collideable=true;
@@ -1804,20 +1928,19 @@ static void kill_player(OBJ* obj) {
 				.y=P8cos(angle)*3
 			}
 		};
-		restart_room();
 	}
+	restart_room(obj->pid);
 	destroy_object(obj); //LEMON: moved here to avoid using ->x and ->y from dead object
 }
 
 // room functions //
 ////////////////////
 
-static void restart_room() {
-	will_restart=true;
-	delay_restart=15;
+static void restart_room(int pid) {
+	cur_inst->restart_delay[pid]=15;
 }
 
-static void next_room() {
+static void next_room_music(void) {
 	if (room.x==2 && room.y==1) {
 		P8music(30,500,7);
 	} else if (room.x==3 && room.y==1) {
@@ -1827,18 +1950,100 @@ static void next_room() {
 	} else if (room.x==5 && room.y==3) {
 		P8music(30,500,7);
 	}
+}
 
-	if (room.x==7) {
-		load_room(0,room.y+1);
-	} else {
-		load_room(room.x+1,room.y);
+static VECI room_after(VECI r) {
+	if (r.x==7) return (VECI){.x=0,.y=r.y+1};
+	return (VECI){.x=r.x+1,.y=r.y};
+}
+
+static void next_room() {
+	next_room_music();
+	VECI n = room_after(room);
+	load_room(n.x, n.y);
+}
+
+static int members_count(void) {
+	int n = 0;
+	for (int p = 0; p < MAX_PLAYERS; p++) n += (cur_inst->members >> p) & 1;
+	return n;
+}
+
+//a player reaches the top of the screen. their room changes, the others stay where they are
+static void player_exit(OBJ* player) {
+	int pid = player->pid;
+	VECI n = room_after(room);
+	int level = n.x%8+n.y*8;
+	Instance* dest = NULL;
+	for (int i = 0; i < MAX_PLAYERS; i++) {
+		Instance* in = &insts[i];
+		if (in->used && in->members && in != cur_inst && (in->rm.x%8+in->rm.y*8)==level) dest = in;
+	}
+	if (dest==NULL && members_count()==1) {
+		next_room(); //just like in the original game
+		return;
+	}
+	//this player leaves for another instance. it is created or joined once everything has been updated
+	next_room_music();
+	cur_inst->members &= ~(1u << pid);
+	G.xfer_pending[pid] = true;
+	G.xfer_level[pid] = level;
+	destroy_object(player);
+}
+
+static bool player_alive_in(Instance* in, int except_pid) {
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &in->objs[i];
+		if (o->active && (o->type==OBJ_PLAYER || o->type==OBJ_PLAYER_SPAWN) && o->pid != except_pid) return true;
+	}
+	return false;
+}
+
+static void spawn_player(int pid) {
+	int sx = 64, sy = 112;
+	for (int tx = 0; tx <= 15; tx++)
+		for (int ty = 0; ty <= 15; ty++)
+			if (entity_at(tx,ty)==ENT_PLAYER_SPAWN) sx = tx*8, sy = ty*8;
+	spawn_pid_ctx = pid;
+	has_key[pid] = false;
+	cur_inst->restart_delay[pid] = 0;
+	init_object(OBJ_PLAYER_SPAWN, sx, sy);
+}
+
+static void process_transfers(void) {
+	for (int pid = 0; pid < MAX_PLAYERS; pid++) {
+		if (!G.xfer_pending[pid]) continue;
+		G.xfer_pending[pid] = false;
+		int level = G.xfer_level[pid];
+		Instance* dest = NULL;
+		for (int i = 0; i < MAX_PLAYERS; i++) {
+			Instance* in = &insts[i];
+			if (in->used && in->members && (in->rm.x%8+in->rm.y*8)==level) dest = in;
+		}
+		if (dest) {
+			cur_inst = dest;
+			dest->members |= 1u << pid;
+			spawn_player(pid);
+		} else {
+			for (int i = 0; i < MAX_PLAYERS && !dest; i++) if (!insts[i].used || !insts[i].members) dest = &insts[i];
+			assert(dest != NULL);
+			memset(dest, 0, sizeof *dest);
+			dest->used = true;
+			dest->members = 1u << pid;
+			cur_inst = dest;
+			spawn_pid_ctx = pid;
+			load_room(level%8, level/8);
+		}
 	}
 }
 
 static bool room_just_loaded = false; //for debugging loading jank
 static void load_room(int x, int y) {
 	has_dashed=false;
-	has_key=false;
+	for (int pid = 0; pid < MAX_PLAYERS; pid++) {
+		if ((cur_inst->members >> pid) & 1) has_key[pid]=false;
+		cur_inst->restart_delay[pid]=0;
+	}
 	room_just_loaded = true;
 
 	//int oldcount = 0;
@@ -1859,6 +2064,12 @@ static void load_room(int x, int y) {
 			int entity = entity_at(tx,ty);
 			if (entity==ENT_ZIP_MOVER) {
 				if (!zip_cell(tx-1,ty) && !zip_cell(tx,ty-1)) spawn_zip_mover(tx,ty);
+			} else if (entity==ENT_PLAYER_SPAWN) {
+				for (int pid = 0; pid < MAX_PLAYERS; pid++) {
+					if (!((cur_inst->members >> pid) & 1)) continue;
+					spawn_pid_ctx = pid;
+					init_object(OBJ_PLAYER_SPAWN,tx*8,ty*8);
+				}
 			} else if (entity==ENT_PLATFORM_LEFT) {
 				init_object(OBJ_PLATFORM,tx*8,ty*8)->dir=-1;
 				//newcount++;
@@ -1886,15 +2097,43 @@ static void load_room(int x, int y) {
 // update function //
 /////////////////////
 
-void Celeste_P8_update() {
-	frames=((frames+1)%30);
-	if (frames==0 && level_index()<30) {
-		seconds=((seconds+1)%60);
-		if (seconds==0) {
-			minutes+=1;
+//what used to happen while drawing: keeping players on the screen and a few object state machines.
+//this has to be part of the update, otherwise the result depends on which room gets drawn
+static void BIG_CHEST_late(OBJ* this);
+static void ORB_late(OBJ* this);
+static void FLAG_late(OBJ* this);
+static void ROOM_TITLE_late(OBJ* this);
+
+static void post_update(void) {
+	if (freeze>0) { return; } //the game does not draw while it is frozen
+
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &objects[i];
+		if (o->active && o->type==OBJ_PLAYER && (o->x<-1 || o->x>121)) {
+			o->x=clamp(o->x,-1,121);
+			o->spd.x=0;
 		}
 	}
-   
+
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &objects[i];
+		if (o->active && o->type==OBJ_BIG_CHEST) BIG_CHEST_late(o);
+	}
+	for (int i = 0; i < MAX_OBJECTS; i++) {
+		OBJ* o = &objects[i];
+		redo_late:;
+		short this_id = o->id;
+		if (o->active) {
+			if (o->type==OBJ_ORB) ORB_late(o);
+			else if (o->type==OBJ_FLAG) FLAG_late(o);
+			else if (o->type==OBJ_ROOM_TITLE) ROOM_TITLE_late(o);
+		}
+		//like in draw: an object could have been removed and replaced by another one
+		if (this_id != o->id) goto redo_late;
+	}
+}
+
+static void instance_update(void) {
 	if (music_timer>0) {
 		music_timer-=1;
 		if (music_timer<=0) {
@@ -1907,23 +2146,32 @@ void Celeste_P8_update() {
 	}
    
 	// cancel if (freeze
-	if (freeze>0) { freeze-=1; return; }
+	if (freeze>0) { freeze-=1; post_update(); return; }
 
 	// screenshake
 	if (shake>0) {
 		shake-=1;
-		P8camera(0,0);
+		cur_inst->cam_x=0;
+		cur_inst->cam_y=0;
 		if (shake>0) {
-			P8camera(-2+P8rnd(5),-2+P8rnd(5));
+			//the original game drew its arguments from right to left, so y comes first
+			int cy=(int)(-2+P8rnd(5));
+			int cx=(int)(-2+P8rnd(5));
+			cur_inst->cam_x=cx;
+			cur_inst->cam_y=cy;
 		}
 	}
    
 	// restart (soon)
-	if (will_restart && delay_restart>0) {
-		delay_restart-=1;
-		if (delay_restart<=0) {
-			will_restart=false;
-			load_room(room.x,room.y);
+	for (int pid = 0; pid < MAX_PLAYERS; pid++) {
+		if (!((cur_inst->members >> pid) & 1) || cur_inst->restart_delay[pid]<=0) continue;
+		cur_inst->restart_delay[pid]-=1;
+		if (cur_inst->restart_delay[pid]<=0) {
+			if (player_alive_in(cur_inst, pid)) {
+				spawn_player(pid); //somebody else is still playing here, so only this player starts over
+			} else {
+				load_room(room.x,room.y);
+			}
 		}
 	}
 
@@ -1958,7 +2206,10 @@ void Celeste_P8_update() {
    
 	// start game
 	if (is_title()) {
-		if (!start_game && (P8btn(k_jump) || P8btn(k_dash))) {
+		int any = 0;
+		for (int pid = 0; pid < MAX_PLAYERS; pid++)
+			if ((cur_inst->members >> pid) & 1) any |= inputs[pid];
+		if (!start_game && (any & ((1<<k_jump)|(1<<k_dash)))) {
 			P8music(-1, 0, 0);
 			start_game_flash=50;
 			start_game=true;
@@ -1971,12 +2222,50 @@ void Celeste_P8_update() {
 			}
 		}
 	}
+
+	post_update();
+}
+
+// update function //
+/////////////////////
+
+void Celeste_P8_update() {
+	frames=((frames+1)%30);
+	if (frames==0) {
+		bool climbing = false;
+		for (int i = 0; i < MAX_PLAYERS; i++) {
+			Instance* in = &insts[i];
+			if (in->used && in->members && (in->rm.x%8+in->rm.y*8)<30) climbing = true;
+		}
+		if (climbing) {
+			seconds=((seconds+1)%60);
+			if (seconds==0) {
+				minutes+=1;
+			}
+		}
+	}
+
+	for (int i = 0; i < MAX_PLAYERS; i++) {
+		if (!insts[i].used || !insts[i].members) continue;
+		cur_inst = &insts[i];
+		instance_update();
+	}
+	process_transfers();
+	for (int i = 0; i < MAX_PLAYERS; i++) {
+		if (insts[i].used && !insts[i].members) insts[i].used = false;
+	}
+	Instance* v = instance_of(view_player);
+	cur_inst = v ? v : &insts[0];
 }
 
 // drawing functions //
 //////////////////////-
 void Celeste_P8_draw() {
+	Instance* v = instance_of(view_player);
+	if (!v) return;
+	cur_inst = v;
 	if (freeze>0) { return; }
+	P8camera(cur_inst->cam_x, cur_inst->cam_y);
    
 	// reset all palette values
 	P8pal_reset();
@@ -2022,7 +2311,7 @@ void Celeste_P8_draw() {
 			P8rectfill(c->x,c->y,c->x+c->w,c->y+4+(1-c->w/64.0)*12,new_bg ? 14 : 1);
 			if (c->x > 128) {
 				c->x = -c->w;
-				c->y = P8rnd(128-8);
+				c->y = P8vrnd(128-8);
 			}
 		}
 	}
@@ -2043,16 +2332,23 @@ void Celeste_P8_draw() {
 	P8map(room.x*16,room.y * 16,off,0,16,16,LAYER_TERRAIN);
    
 	// draw objects
+	bool share_room = members_count() > 1;
 	for (int i = 0; i < MAX_OBJECTS; i++) {
 		OBJ* o = &objects[i];
 		redo_draw:;
 		short this_id = o->id;
 		if (o->active && (o->type!=OBJ_PLATFORM && o->type!=OBJ_BIG_CHEST && o->type!=OBJ_ZIP_MOVER)) {
-			draw_object(o);
+			//when two players are in the same place, the one that is being played is drawn last so it can be seen
+			if (!(share_room && o->type==OBJ_PLAYER && o->pid==view_player)) draw_object(o);
 		}
 		
 		//LEMON: draw_object() could have deleted obj, and something could have been moved in its place, so check for that in order not to skip drawing an object
 		if (this_id != o->id) goto redo_draw;
+	}
+	if (share_room) {
+		for (int i = 0; i < MAX_OBJECTS; i++) {
+			if (objects[i].active && objects[i].type==OBJ_PLAYER && objects[i].pid==view_player) draw_object(&objects[i]);
+		}
 	}
    
 	// draw fg terrain
@@ -2067,7 +2363,7 @@ void Celeste_P8_draw() {
 		P8rectfill(p->x,p->y,p->x+p->s,p->y+p->s,p->c);
 		if (p->x>128+4) { 
 			p->x=-4;
-			p->y=P8rnd(128);
+			p->y=P8vrnd(128);
 		}
 		p++;
 	}
@@ -2102,7 +2398,7 @@ void Celeste_P8_draw() {
 	if (level_index()==30) {
 		OBJ* p = NULL;
 		for (int i = 0; i < MAX_OBJECTS; i++) {
-			if (objects[i].active && objects[i].type==OBJ_PLAYER) {
+			if (objects[i].active && objects[i].type==OBJ_PLAYER && objects[i].pid==view_player) {
 				p = &objects[i];
 				break;
 			}
@@ -2218,40 +2514,101 @@ static bool spikes_at(float x,float y,int w,int h,float xspd,float yspd) {
 //////////END/////////
 
 void Celeste_P8__DEBUG(void) {
-	if (is_title()) start_game = true, start_game_flash=1;
-	else next_room();
+	for (int i = 0; i < MAX_PLAYERS; i++) {
+		if (!insts[i].used || !insts[i].members) continue;
+		cur_inst = &insts[i];
+		if (is_title()) start_game = true, start_game_flash=1;
+		else next_room();
+	}
+	cur_inst = &insts[0];
 }
 
-//all of the global game variables; this holds the entire game state (exc. music/sounds playing)
-#define LISTGVARS(V) \
-	V(rnd_seed_lo) V(rnd_seed_hi) \
-	V(room) V(freeze) V(shake) V(will_restart) V(delay_restart) V(got_fruit) \
-	V(has_dashed) V(sfx_timer) V(has_key) V(pause_player) V(flash_bg) V(music_timer) \
-	V(new_bg) V(frames) V(seconds) V(minutes) V(deaths) V(max_djump) V(start_game) \
-	V(start_game_flash) V(clouds) V(particles) V(dead_particles) V(objects)
+//////// co-op ////////////
 
-size_t Celeste_P8_get_state_size(void) {
-#define V_SIZE(v) (sizeof v) +
-	enum { //force comptime evaluation
-		sz = LISTGVARS(V_SIZE) - 0
-	};
-	return sz;
-#undef V_SIZE
+void Celeste_P8_set_input(int player, int buttons) {
+	if (player >= 0 && player < MAX_PLAYERS) inputs[player] = buttons;
 }
 
-void Celeste_P8_save_state(void* st_) {
-	assert(st_ != NULL);
-	char* st = (char*)st_;
-#define V_SAVE(v) memcpy(st, &v, sizeof v), st += sizeof v;
-	LISTGVARS(V_SAVE)
-#undef V_SAVE
-}
-void Celeste_P8_load_state(const void* st_) {
-	assert(st_ != NULL);
-	const char* st = (const char*)st_;
-#define V_LOAD(v) memcpy(&v, st, sizeof v), st += sizeof v;
-	LISTGVARS(V_LOAD)
-#undef V_LOAD
+void Celeste_P8_set_view(int player) {
+	if (player >= 0 && player < num_players) view_player = player;
 }
 
-#undef LISTGVARS
+int Celeste_P8_context_players(void) {
+	return (int)cur_inst->members;
+}
+
+int Celeste_P8_player_level(int player) {
+	Instance* in = instance_of(player);
+	return in ? in->rm.x%8+in->rm.y*8 : -1;
+}
+
+//a checksum of everything that has an effect on the game. things that are only drawn (the hair, the text that is
+//being typed, clouds) are left out because they depend on what a player has been looking at
+static unsigned long long fnv1a(unsigned long long h, const void* d, size_t n) {
+	const unsigned char* p = (const unsigned char*)d;
+	while (n--) { h ^= *p++; h *= 1099511628211ULL; }
+	return h;
+}
+#define HASH(x) h = fnv1a(h, &(x), sizeof (x))
+static unsigned coop_checksum(void) {
+	unsigned long long h = 1469598103934665603ULL;
+	HASH(rnd_seed_lo); HASH(rnd_seed_hi);
+	HASH(frames); HASH(seconds); HASH(minutes); HASH(deaths); HASH(got_fruit);
+	HASH(max_djump); HASH(has_key); HASH(start_game); HASH(start_game_flash);
+	HASH(G.next_id); HASH(G.xfer_pending); HASH(G.xfer_level);
+	for (int n = 0; n < MAX_PLAYERS; n++) {
+		Instance* in = &insts[n];
+		HASH(in->used);
+		if (!in->used) continue;
+		HASH(in->members); HASH(in->rm.x); HASH(in->rm.y);
+		HASH(in->frz); HASH(in->shk); HASH(in->cam_x); HASH(in->cam_y);
+		HASH(in->dashed); HASH(in->paused); HASH(in->flashbg); HASH(in->newbg);
+		HASH(in->sfxt); HASH(in->musict); HASH(in->restart_delay);
+		for (int i = 0; i < MAX_OBJECTS; i++) {
+			OBJ* o = &in->objs[i];
+			HASH(o->active);
+			if (!o->active) continue;
+			HASH(o->id); HASH(o->pid); HASH(o->type); HASH(o->collideable); HASH(o->solids);
+			HASH(o->spr); HASH(o->flip_x); HASH(o->x); HASH(o->y);
+			HASH(o->hitbox); HASH(o->spd); HASH(o->rem);
+			HASH(o->p_jump); HASH(o->p_dash); HASH(o->grace); HASH(o->jbuffer); HASH(o->djump);
+			HASH(o->dash_time); HASH(o->dash_effect_time); HASH(o->dash_target); HASH(o->dash_accel);
+			HASH(o->was_on_ground);
+			HASH(o->state); HASH(o->delay); HASH(o->target); HASH(o->hide_in); HASH(o->hide_for);
+			HASH(o->timer); HASH(o->offset); HASH(o->start); HASH(o->off);
+			HASH(o->fly); HASH(o->step); HASH(o->sfx_delay); HASH(o->duration);
+			HASH(o->last); HASH(o->dir); HASH(o->particle_count); HASH(o->score); HASH(o->show);
+			HASH(o->zip_x); HASH(o->zip_y); HASH(o->zip_dx); HASH(o->zip_dy); HASH(o->zip_mx); HASH(o->zip_my);
+			HASH(o->zip_cols); HASH(o->zip_rows); HASH(o->zip_lift_x); HASH(o->zip_lift_y);
+			HASH(o->zip_lift_timer); HASH(o->zip_rider_timer);
+		}
+	}
+	return (unsigned)(h ^ (h >> 32));
+}
+#undef HASH
+
+size_t Celeste_P8_coop_state_size(void) {
+	return sizeof G;
+}
+
+void Celeste_P8_coop_save(void* st, unsigned* checksum) {
+	assert(st != NULL);
+	G.rnd_lo = rnd_seed_lo;
+	G.rnd_hi = rnd_seed_hi;
+	memcpy(st, &G, sizeof G);
+	if (checksum) *checksum = coop_checksum();
+}
+
+void Celeste_P8_coop_load(const void* st) {
+	assert(st != NULL);
+	memcpy(&G, st, sizeof G);
+	rnd_seed_lo = G.rnd_lo;
+	rnd_seed_hi = G.rnd_hi;
+	Instance* v = instance_of(view_player);
+	cur_inst = v ? v : &insts[0];
+}
+
+//the single player version of the above
+size_t Celeste_P8_get_state_size(void) { return sizeof G; }
+void Celeste_P8_save_state(void* st) { Celeste_P8_coop_save(st, NULL); }
+void Celeste_P8_load_state(const void* st) { Celeste_P8_coop_load(st); }

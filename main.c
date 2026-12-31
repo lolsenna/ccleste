@@ -8,6 +8,8 @@
 #include <time.h>
 #include "audio.h"
 #include "celeste.h"
+#include "coop.h"
+#include "network.h"
 #include "tile.h"
 #include "tilemap.h"
 
@@ -240,6 +242,9 @@ static int read_keyboard(void) {
 	if (IsKeyDown(KEY_DOWN))  state |= 1 << 3;
 	if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_C) || IsKeyDown(KEY_N)) state |= 1 << 4;
 	if (IsKeyDown(KEY_X) || IsKeyDown(KEY_V) || IsKeyDown(KEY_M)) state |= 1 << 5;
+#ifdef CELESTE_TEST_HOOKS
+	if (IsKeyDown(KEY_T)) state |= 0x40; /* tests only: go to the next room */
+#endif
 	return state;
 }
 
@@ -255,6 +260,13 @@ static uint64_t map_cell(int x, int y) {
 	return tilemap_data[x + y*TILEMAP_W];
 }
 
+/* in a co-op game every room is simulated, but only the one the local player is in makes sounds */
+static bool sound_is_mine(void) {
+	if (!coop_active()) return true;
+	if (coop_resimulating()) return false;
+	return (Celeste_P8_context_players() >> coop_local_player()) & 1;
+}
+
 static int pico8emu(CELESTE_P8_CALLBACK_TYPE call, ...) {
 	int ret = 0;
 	va_list args;
@@ -265,6 +277,7 @@ static int pico8emu(CELESTE_P8_CALLBACK_TYPE call, ...) {
 	switch (call) {
 		case CELESTE_P8_MUSIC: { /* music(idx,fade,mask) */
 			int index = INT_ARG(), fade = INT_ARG();
+			if (!sound_is_mine()) break;
 			current_music = index;
 			if (index == -1) Audio_StopMusic(fade);
 			else Audio_PlayMusic(index, fade);
@@ -278,11 +291,11 @@ static int pico8emu(CELESTE_P8_CALLBACK_TYPE call, ...) {
 				blit(&gfx, 8*(sprite%16), 8*(sprite/16), x-camera_x, y-camera_y, -1, flipx);
 		} break;
 		case CELESTE_P8_BTN:
-			ret = !!(buttons_state & (1 << INT_ARG()));
-			break;
-		case CELESTE_P8_SFX:
-			Audio_PlaySound(INT_ARG());
-			break;
+			break; //inputs are given with Celeste_P8_set_input()
+		case CELESTE_P8_SFX: {
+			int id = INT_ARG();
+			if (sound_is_mine()) Audio_PlaySound(id);
+		} break;
 		case CELESTE_P8_PAL: {
 			int a = INT_ARG(), b = INT_ARG();
 			if (a >= 0 && a < 16 && b >= 0 && b < 16) pal[a] = b;
@@ -364,6 +377,30 @@ static int pico8emu(CELESTE_P8_CALLBACK_TYPE call, ...) {
 
 /* ---- main -------------------------------------------------------------- */
 
+/* what is going on with the other player */
+static void draw_coop_hud(void) {
+	if (!coop_active()) return;
+	char text[32];
+	const char* status = coop_status();
+	if (!*status && !coop_synced()) status = "connecting";
+	if (*status) {
+		snprintf(text, sizeof text, "%s", status);
+		int w = 4*(int)strlen(text), x = (P8_W-w)/2, y = 112;
+		p8_rectfill(x-2, y-2, x+w, y+6, 0);
+		p8_print(text, x, y, 7);
+		return;
+	}
+	int me = coop_local_player(), other = 1 - me;
+	int mine = Celeste_P8_player_level(me), theirs = Celeste_P8_player_level(other);
+	if (theirs < 0 || theirs == mine) return;
+	if (theirs >= 31) snprintf(text, sizeof text, "P%d TITLE", other+1);
+	else if (theirs == 30) snprintf(text, sizeof text, "P%d SUMMIT", other+1);
+	else snprintf(text, sizeof text, "P%d %dM", other+1, (theirs+1)*100);
+	int w = 4*(int)strlen(text), x = P8_W-w-3, y = 120;
+	p8_rectfill(x-2, y-2, x+w, y+6, 0);
+	p8_print(text, x, y, other ? 10 : 8);
+}
+
 static void present(Texture2D screen) {
 	static Color rgba[P8_W*P8_H];
 	for (int i = 0; i < P8_W*P8_H; i++) rgba[i] = base_palette[fb[i]];
@@ -381,7 +418,9 @@ static void present(Texture2D screen) {
 
 int main(int argc, char** argv) {
 	SetTraceLogLevel(LOG_WARNING);
-	SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+#ifndef __EMSCRIPTEN__
+	SetConfigFlags(FLAG_WINDOW_RESIZABLE); /* in a web page the canvas is sized by the page */
+#endif
 	InitWindow(P8_W*START_SCALE, P8_H*START_SCALE, "Celeste");
 	if (!IsWindowReady()) return 1;
 	SetExitKey(KEY_NULL); /* escape pauses instead */
@@ -403,6 +442,7 @@ int main(int argc, char** argv) {
 	FILE* tas = NULL;
 	if (argc > 1 && !(tas = fopen(argv[1], "r"))) perror(argv[1]);
 
+	network_init();
 	Audio_Init();
 	reset_palette();
 	load_data();
@@ -426,8 +466,29 @@ int main(int argc, char** argv) {
 	double last_time = GetTime();
 
 	while (running && !WindowShouldClose()) {
+		/* a co-op game starts when the other player connects, and ends when they leave */
+		bool online = network_get_role() != 0 && network_is_connected();
+		if (online && !coop_active()) {
+			if (coop_start(network_get_role() - 1)) {
+				Audio_StopAll();
+				current_music = -1;
+				paused = 0;
+				char msg[48];
+				snprintf(msg, sizeof msg, "co-op: you are player %d", network_get_role());
+				osd_set(msg);
+			}
+		} else if (!online && coop_active()) {
+			coop_stop();
+			Audio_StopAll();
+			current_music = -1;
+			Celeste_P8_set_rndseed((unsigned)time(NULL));
+			Celeste_P8_init();
+			osd_set("partner left, single player");
+		}
+		bool coop = coop_active();
+
 		/* hold F9 to reset */
-		if (initial_state && IsKeyDown(KEY_F9)) {
+		if (!coop && initial_state && IsKeyDown(KEY_F9)) {
 			if (++reset_timer >= 30) {
 				reset_timer = 0;
 				osd_set("reset");
@@ -446,15 +507,21 @@ int main(int argc, char** argv) {
 		int shift = IsKeyDown(KEY_LEFT_SHIFT);
 
 		if (IsKeyPressed(KEY_DELETE) || (pressed & (1 << BTN_EXIT))) running = 0;
+#ifndef __EMSCRIPTEN__
 		if (IsKeyPressed(KEY_F11)) {
 			ToggleBorderlessWindowed();
 			osd_set("toggle fullscreen");
 		}
+#endif
 		if (IsKeyPressed(KEY_ESCAPE) || (pressed & (1 << BTN_PAUSE))) {
-			paused = !paused;
-			Audio_SetPaused(paused);
+			if (coop) {
+				osd_set("cannot pause online");
+			} else {
+				paused = !paused;
+				Audio_SetPaused(paused);
+			}
 		}
-		if ((shift && IsKeyPressed(KEY_S)) || (pressed & (1 << BTN_SAVE))) {
+		if (!coop && ((shift && IsKeyPressed(KEY_S)) || (pressed & (1 << BTN_SAVE)))) {
 			if (!saved_state) saved_state = malloc(Celeste_P8_get_state_size());
 			if (saved_state) {
 				osd_set("save state");
@@ -462,7 +529,7 @@ int main(int argc, char** argv) {
 				saved_music = current_music;
 			}
 		}
-		if (saved_state && ((shift && IsKeyPressed(KEY_D)) || (pressed & (1 << BTN_LOAD)))) {
+		if (!coop && saved_state && ((shift && IsKeyPressed(KEY_D)) || (pressed & (1 << BTN_LOAD)))) {
 			osd_set("load state");
 			if (paused) paused = 0, Audio_SetPaused(0);
 			Celeste_P8_load_state(saved_state);
@@ -477,7 +544,7 @@ int main(int argc, char** argv) {
 			osd_set(enable_screenshake ? "screenshake: on" : "screenshake: off");
 		}
 
-		if (!tas) {
+		if (!tas || coop) {
 			buttons_state = read_keyboard() | (pad & 0x3F);
 		} else if (!paused) {
 			int btn = 0;
@@ -491,7 +558,12 @@ int main(int argc, char** argv) {
 			p8_rectfill(x0-1, y0-1, x0+6*4+1, y0+6+1, 6);
 			p8_rectfill(x0, y0, x0+6*4, y0+6, 0);
 			p8_print("paused", x0+1, y0+1, 7);
+		} else if (coop) {
+			coop_frame(buttons_state);   /* runs the game, with rollback */
+			Celeste_P8_draw();
+			draw_coop_hud();
 		} else {
+			Celeste_P8_set_input(0, buttons_state);
 			Celeste_P8_update();
 			Celeste_P8_draw();
 		}
@@ -501,9 +573,12 @@ int main(int argc, char** argv) {
 		Audio_Update((int)((now - last_time)*1000 + 0.5));
 		last_time = now;
 
+		/* when this machine is ahead of the other one it runs a bit slower so that they can catch up */
+		SetTargetFPS(coop && coop_frames_ahead() > 0.5f ? 29 : 30);
 		present(screen);
 	}
 
+	coop_stop();
 	if (tas) fclose(tas);
 	free(initial_state);
 	free(saved_state);

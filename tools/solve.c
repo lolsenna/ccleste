@@ -18,7 +18,6 @@ static int btns;
 static int cb(CELESTE_P8_CALLBACK_TYPE c, ...) {
 	va_list a; va_start(a, c); int r = 0;
 	switch (c) {
-		case CELESTE_P8_BTN: r = !!(btns & (1 << va_arg(a, int))); break;
 		case CELESTE_P8_ENTITY_AT: { int x = va_arg(a, int), y = va_arg(a, int);
 			r = (x < 0 || y < 0 || x >= TILEMAP_W || y >= TILEMAP_H) ? 0 : TILE_ENTITY(tilemap_data[x + y*TILEMAP_W]); } break;
 		case CELESTE_P8_TILE_PARAMS: { int x = va_arg(a, int), y = va_arg(a, int);
@@ -33,7 +32,7 @@ static int cb(CELESTE_P8_CALLBACK_TYPE c, ...) {
 #define TAIL_OFF ((int)offsetof(OBJ, particle_count))
 #define SEG (HEAD + (int)sizeof(OBJ) - TAIL_OFF)
 typedef struct {
-	int n, max_djump, delay_restart, freeze; bool will_restart, has_key, pause_player; VECI room;
+	int n, s_djump, s_restart, s_freeze; bool s_key, s_paused; VECI s_room;
 	bool got[FRUIT_COUNT];
 } Head;
 #define SNAP_MAX (sizeof(Head) + 30*SEG)
@@ -48,8 +47,8 @@ static int save(unsigned char* out) {
 		memcpy(p, o, HEAD); memcpy(p + HEAD, (char*)o + TAIL_OFF, sizeof(OBJ) - TAIL_OFF);
 		p += SEG; h->n++;
 	}
-	h->max_djump = max_djump; h->delay_restart = delay_restart; h->freeze = freeze;
-	h->will_restart = will_restart; h->has_key = has_key; h->pause_player = pause_player; h->room = room;
+	h->s_djump = max_djump[0]; h->s_restart = cur_inst->restart_delay[0]; h->s_freeze = freeze;
+	h->s_key = has_key[0]; h->s_paused = pause_player; h->s_room = room;
 	memcpy(h->got, got_fruit, sizeof h->got);
 	return sizeof(Head) + h->n * SEG;
 }
@@ -60,8 +59,8 @@ static void restore(const unsigned char* in) {
 		OBJ* o = &objects[i];
 		memcpy(o, p, HEAD); memcpy((char*)o + TAIL_OFF, p + HEAD, sizeof(OBJ) - TAIL_OFF);
 	}
-	max_djump = h->max_djump; delay_restart = h->delay_restart; freeze = h->freeze;
-	will_restart = h->will_restart; has_key = h->has_key; pause_player = h->pause_player; room = h->room;
+	max_djump[0] = h->s_djump; cur_inst->restart_delay[0] = h->s_restart; freeze = h->s_freeze;
+	has_key[0] = h->s_key; pause_player = h->s_paused; room = h->s_room;
 	memcpy(got_fruit, h->got, sizeof h->got);
 }
 
@@ -99,10 +98,10 @@ static int bucket_take(unsigned long long k, int limit) {
 }
 
 typedef struct { int dx, dy, jump, dash; } Input;
-static Input inputs[16]; static int ninputs;
+static Input move_set[16]; static int ninputs;
 static void init_inputs(void) {
-	for (int dx = -1; dx <= 1; dx++) for (int j = 0; j < 2; j++) inputs[ninputs++] = (Input){dx, 0, j, 0};
-	for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) inputs[ninputs++] = (Input){dx, dy, 0, 1};
+	for (int dx = -1; dx <= 1; dx++) for (int j = 0; j < 2; j++) move_set[ninputs++] = (Input){dx, 0, j, 0};
+	for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) move_set[ninputs++] = (Input){dx, dy, 0, 1};
 }
 static int to_btns(Input i) {
 	return (i.dx < 0) << k_left | (i.dx > 0) << k_right | (i.dy < 0) << k_up | (i.dy > 0) << k_down | i.jump << k_jump | i.dash << k_dash;
@@ -122,7 +121,7 @@ static int run_input(int rx, int ry, int goal, int level) {
 		Celeste_P8_update();
 		if (with_draw) Celeste_P8_draw();
 		if (room.x != rx || room.y != ry) return 2;
-		if (will_restart || !find_player()) return 0;
+		if (cur_inst->restart_delay[0] > 0 || !find_player()) return 0;
 		if (goal == 1 && got_fruit[level]) return 3;
 	}
 	return 1;
@@ -168,11 +167,11 @@ static int cand_cmp(const void* a, const void* b) {
 /* goal 0: leave through the top. goal 1: collect a strawberry. returns frames or -1 */
 static int search(int rx, int ry, int djump, int goal, int verbose, int maxframes, long cap, int per_bucket) {
 	for (int i = 0; i < MAX_OBJECTS; i++) objects[i].active = false;
-	max_djump = djump; has_key = false; will_restart = false; pause_player = false; freeze = 0;
+	max_djump[0] = djump; has_key[0] = false; cur_inst->restart_delay[0] = 0; pause_player = false; freeze = 0;
 	memset(got_fruit, 0, sizeof got_fruit);
 	load_room(rx, ry);
 	int spawn = 0;
-	for (; spawn < 200 && !find_player(); spawn++) { btns = 0; Celeste_P8_update(); }
+	for (; spawn < 200 && !find_player(); spawn++) { btns = 0; Celeste_P8_set_input(0, 0); Celeste_P8_update(); }
 	if (!find_player()) { puts("no player spawn"); return -1; }
 	make_dist(rx, ry, goal);
 
@@ -190,8 +189,8 @@ static int search(int rx, int ry, int djump, int goal, int verbose, int maxframe
 			const unsigned char* s = cur + poff[n];
 			restore(s); OBJ* pl = find_player(); int dj = pl ? pl->djump : 0;
 			for (int k = 0; k < ninputs; k++) {
-				if (inputs[k].dash && dj <= 0) continue;
-				restore(s); btns = to_btns(inputs[k]);
+				if (move_set[k].dash && dj <= 0) continue;
+				restore(s); btns = to_btns(move_set[k]); Celeste_P8_set_input(0, btns);
 				int st = run_input(rx, ry, goal, level);
 				if (st == 2 && goal == 0) { result = (f+1)*macro; wi = k; wp = n; break; }
 				if (st == 3) { result = (f+1)*macro; wi = k; wp = n; break; }
@@ -214,7 +213,7 @@ static int search(int rx, int ry, int djump, int goal, int verbose, int maxframe
 			lay_in[f] = malloc(ns+1); lay_par[f] = malloc((ns+1)*sizeof(unsigned));
 			long nn = 0; noff[0] = 0;
 			for (long i = 0; i < ns; i++) {
-				restore(cur + poff[sel[i].par]); btns = to_btns(inputs[sel[i].in]); run_input(rx, ry, goal, level);
+				restore(cur + poff[sel[i].par]); btns = to_btns(move_set[sel[i].in]); Celeste_P8_set_input(0, btns); run_input(rx, ry, goal, level);
 				int sz2 = save(tmp);
 				if (noff[nn] + sz2 > (long)arena - (long)SNAP_MAX) break;
 				memcpy(nxt + noff[nn], tmp, sz2); noff[nn+1] = noff[nn] + sz2;
@@ -229,7 +228,7 @@ static int search(int rx, int ry, int djump, int goal, int verbose, int maxframe
 				char* path = malloc(maxframes*8); int len = 0; int stack[1000], sp = 0; long idx = wp;
 				stack[sp++] = wi;
 				for (int ff = f-1; ff >= 0; ff--) { stack[sp++] = lay_in[ff][idx]; idx = lay_par[ff][idx]; }
-				for (int i = sp-1; i >= 0; i--) len += sprintf(path+len, "%d,", to_btns(inputs[stack[i]]));
+				for (int i = sp-1; i >= 0; i--) len += sprintf(path+len, "%d,", to_btns(move_set[stack[i]]));
 				printf("  inputs after the %d frame spawn: %s\n", spawn, path); free(path);
 			}
 			break;
@@ -243,11 +242,11 @@ static int search(int rx, int ry, int djump, int goal, int verbose, int maxframe
 /* thorough mode: breadth first, every coarse state is expanded once (a few per bucket) */
 static int search_bfs(int rx, int ry, int djump, int goal, int verbose, int maxframes, long cap, int per_bucket) {
 	for (int i = 0; i < MAX_OBJECTS; i++) objects[i].active = false;
-	max_djump = djump; has_key = false; will_restart = false; pause_player = false; freeze = 0;
+	max_djump[0] = djump; has_key[0] = false; cur_inst->restart_delay[0] = 0; pause_player = false; freeze = 0;
 	memset(got_fruit, 0, sizeof got_fruit);
 	load_room(rx, ry);
 	int spawn = 0;
-	for (; spawn < 200 && !find_player(); spawn++) { btns = 0; Celeste_P8_update(); }
+	for (; spawn < 200 && !find_player(); spawn++) { btns = 0; Celeste_P8_set_input(0, 0); Celeste_P8_update(); }
 	if (!find_player()) { puts("no player spawn"); return -1; }
 	int level = rx % 8 + ry*8;
 	size_t arena = (size_t)cap * (sizeof(Head) + 8*SEG) + SNAP_MAX;
@@ -264,8 +263,8 @@ static int search_bfs(int rx, int ry, int djump, int goal, int verbose, int maxf
 			const unsigned char* s = cur + poff[n];
 			restore(s); OBJ* pl = find_player(); int dj = pl ? pl->djump : 0;
 			for (int k = 0; k < ninputs; k++) {
-				if (inputs[k].dash && dj <= 0) continue;
-				restore(s); btns = to_btns(inputs[k]);
+				if (move_set[k].dash && dj <= 0) continue;
+				restore(s); btns = to_btns(move_set[k]); Celeste_P8_set_input(0, btns);
 				int st = run_input(rx, ry, goal, level);
 				if (st == 2 && goal == 0) { result = (f+1)*macro; wi = k; wp = n; break; }
 				if (st == 3) { result = (f+1)*macro; wi = k; wp = n; break; }
@@ -283,7 +282,7 @@ static int search_bfs(int rx, int ry, int djump, int goal, int verbose, int maxf
 				char* path = malloc(maxframes*8); int len = 0; int stack[2000], sp = 0; long idx = wp;
 				stack[sp++] = wi;
 				for (int ff = f-1; ff >= 0; ff--) { stack[sp++] = lay_in[ff][idx]; idx = lay_par[ff][idx]; }
-				for (int i = sp-1; i >= 0; i--) len += sprintf(path+len, "%d,", to_btns(inputs[stack[i]]));
+				for (int i = sp-1; i >= 0; i--) len += sprintf(path+len, "%d,", to_btns(move_set[stack[i]]));
 				printf("  inputs after the %d frame spawn: %s\n", spawn, path); free(path);
 			}
 			break;

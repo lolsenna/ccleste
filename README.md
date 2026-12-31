@@ -76,3 +76,44 @@ Sound wave files are taken from [https://github.com/JeffRuLz/Celeste-Classic-GBA
 music ogg files were obtained by converting the .wav dumps from pico 8, which I did using audacity & ffmpeg.
 
 All credit for the original game goes to the original developers (Maddy Thorson & Noel Berry).
+
+
+## Maps
+
+The map in `tilemap.h` is a new set of 30 rooms followed by the original summit and title screens. Rooms
+after the big chest (room 11) are designed for two dashes. See `tools/README.md` for how to edit the rooms,
+preview them and check them with the bot. The original map is kept in `tools/original_tilemap.h`.
+
+
+## Two player co-op (web)
+
+In the web build two people can play together. One creates a room and the other joins it with the room code
+(`web/networking.js` does that with Firebase and WebRTC). As soon as both are connected the game restarts as a
+two player game, and when one of them leaves it goes back to a single player game.
+
+* The host is player 1 (red hair), the guest is player 2 (yellow hair). Both run the whole game and only send their
+  buttons to each other. If the other player's buttons were not what had been guessed, the last few frames are played
+  again (rollback, with [GekkoNet](https://github.com/HeatXD/GekkoNet)).
+* **Everybody has their own room.** When a player gets to the top of the screen only they go to the next level.
+  The other one stays where they are until they get there too. Players in the same level share it: they see each other,
+  and strawberries, keys, balloons, springs, crumble blocks and zip movers are shared.
+* If one of two players in the same room dies, only that player starts over. A player who is alone in a room starts
+  over like in the original game.
+* When the other player is somewhere else, their level is shown in the corner, for example `P2 300M`.
+* Everybody picks up their own things: every player has their own dashes, key and double dash from the orb.
+* No pause, save state or reset while playing online.
+
+### Building the web version
+
+You need [Emscripten](https://emscripten.org). Then:
+
+```
+emcmake cmake -S . -B build-web -DPLATFORM=Web
+cmake --build build-web
+```
+
+This makes `build-web/ccleste.html` (from `web/shell.html`) next to `ccleste.js`, `ccleste.wasm`, `ccleste.data` and
+the two networking scripts. They have to be served over http, for example with `python3 -m http.server`.
+
+`network.cpp` calls the functions that `web/networking.js` and `web/networkingcom.js` put on `window`. A desktop build
+has no networking (the functions in `network.cpp` do nothing there), so it is always a single player game.
