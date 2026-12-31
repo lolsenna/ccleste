@@ -1,0 +1,6 @@
+[submodule "gekkonet-src"]
+	path = gekkonet-src
+	url = https://github.com/HeatXD/GekkoNet.git
+[submodule "raylib-src"]
+	path = raylib-src
+	url = https://github.com/raysan5/raylib.git

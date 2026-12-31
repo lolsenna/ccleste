@@ -1,0 +1,9 @@
+git submodule deinit -f raylib-src
+git rm -f raylib-src
+rm -rf .git/modules/raylib-src
+
+git submodule deinit -f gekkonet-src
+git rm -f gekkonet-src
+rm -rf .git/modules/gekkonet-src
+
+git commit -m "remove modules"
