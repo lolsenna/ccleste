@@ -11,8 +11,8 @@
   indicator, and a `Module` object wired up the way raylib's web backend
   expects (it looks for a canvas with id="canvas").
 
-  All element IDs used by networking.js (roomInput, createButton,
-  joinButton, roomDisplay, roomCode, networkStatus, network-identity,
+  All element IDs used by networking.js (roomInput, connectButton,
+  roomDisplay, roomCode, networkStatus, network-identity,
   networkLog) must stay exactly as-is - networking.js looks them up by
   id, it doesn't know or care about the surrounding styling.
 
@@ -175,11 +175,7 @@
       cursor: not-allowed;
     }
 
-    #createButton {
-      background: var(--p1);
-    }
-
-    #joinButton {
+    #connectButton {
       background: var(--p2);
     }
 
@@ -394,10 +390,9 @@
 
   <div id="network-panel">
     <div id="network-controls">
-      <input id="roomInput" type="text" placeholder="Room code" autocomplete="off" autocapitalize="characters"
-        spellcheck="false">
-      <button id="createButton">Create Room</button>
-      <button id="joinButton">Join Room</button>
+      <input id="roomInput" type="text" placeholder="Room name, e.g. kitchen-table" autocomplete="off"
+        autocapitalize="characters" spellcheck="false" maxlength="32" disabled>
+      <button id="connectButton" disabled>Connect</button>
     </div>
 
     <span id="roomDisplay" hidden>

@@ -115,7 +115,7 @@ function setStatus(text, className = "") {
  *   1 = host  (created the room -- deals the board in main.c)
  *   2 = guest (joined the room -- waits for the host's board packet)
  *
- * `role` is set as soon as createRoom()/joinRoom() succeeds, which
+ * `role` is set as soon as connectRoom() succeeds, which
  * happens before the RTCDataChannel even opens, so by the time
  * network_is_connected() first returns true this is already correct.
  */
@@ -138,51 +138,80 @@ async function authenticate() {
     $("network-identity").textContent =
         `Player: ${playerId}\nFirebase UID: ${firebaseUid}`;
 
-    setStatus("Firebase connected. Create or join a room.", "info");
+    setStatus("Connected. Type a room name to play with a friend.", "info");
+    setConnectUiEnabled(true);
+    $("roomInput").focus();
 }
 
 /* ---------------------------------------------------------------
  * Room handling
  * --------------------------------------------------------------- */
 
-function generateRoomId() {
-    return Math.random()
-        .toString(36)
-        .substring(2, 8)
-        .toUpperCase();
-}
+/*
+ * One text box, one button: type a room name and connect. Whoever gets there first creates the room and becomes the
+ * host (player 1), the next one joins it as the guest (player 2). A third person gets "room full".
+ *
+ * The security rules only allow hostId/guestId/createdAt/signals under a room, so both roles are claimed with an
+ * atomic transaction on their own field. That makes it safe when two people connect at the same moment: exactly one
+ * of them wins the host slot and the other one falls through to the guest slot.
+ */
+const ROOM_NAME_PATTERN = /^[A-Z0-9_-]{1,32}$/;
 
-async function createRoom() {
-    /*
-     * The security rules only allow hostId/guestId/createdAt/signals
-     * under a room -- no top-level "status" or "players" node, and
-     * every other field is rejected outright. So instead of checking
-     * existence with get() and then set()-ing a whole room object
-     * (which both raced with other clients AND would have been
-     * rejected for shape), we atomically claim rooms/{id}/hostId with
-     * a transaction: it only succeeds if that field is still null,
-     * which doubles as our "is this room free" check.
-     */
-    let newRoomId = null;
+async function connectRoom() {
+    const requestedRoom =
+        $("roomInput").value.trim().toUpperCase();
 
-    for (let attempt = 0; attempt < 20; attempt++) {
-        const candidate = generateRoomId();
-        const hostRef = ref(db, `rooms/${candidate}/hostId`);
-
-        const result = await runTransaction(
-            hostRef,
-            currentHostId => (currentHostId === null ? playerId : undefined)
-        );
-
-        if (result.committed) {
-            newRoomId = candidate;
-            break;
-        }
+    if (!requestedRoom) {
+        setStatus("Enter a room name.", "error");
+        return false;
     }
 
-    if (!newRoomId)
-        throw new Error("Unable to generate an unused room.");
+    if (!ROOM_NAME_PATTERN.test(requestedRoom)) {
+        setStatus(
+            "Room names can use letters, numbers, - and _ (up to 32).",
+            "error"
+        );
+        return false;
+    }
 
+    setStatus("Connecting to room " + requestedRoom + "...", "waiting");
+
+    // First try to be the host: this only succeeds if nobody has claimed the room yet.
+    const hostRef = ref(db, `rooms/${requestedRoom}/hostId`);
+
+    const hostClaim = await runTransaction(
+        hostRef,
+        currentHostId => (currentHostId === null || currentHostId === undefined ? playerId : undefined)
+    );
+
+    if (hostClaim.committed) {
+        await becomeHost(requestedRoom);
+        return true;
+    }
+
+    // Somebody is already hosting it, so try to be the guest.
+    const hostId = hostClaim.snapshot.val();
+
+    const guestRef = ref(db, `rooms/${requestedRoom}/guestId`);
+
+    const guestClaim = await runTransaction(
+        guestRef,
+        currentGuestId => (currentGuestId === null || currentGuestId === undefined ? playerId : undefined)
+    );
+
+    if (!guestClaim.committed) {
+        setStatus(
+            "ROOM FULL \u2014 two players are already in " + requestedRoom + ".",
+            "error"
+        );
+        return false;
+    }
+
+    becomeGuest(requestedRoom, hostId, guestRef);
+    return true;
+}
+
+async function becomeHost(newRoomId) {
     roomId = newRoomId;
     roomRef = ref(db, `rooms/${roomId}`);
     role = "host";
@@ -191,8 +220,7 @@ async function createRoom() {
 
     await set(ref(db, `rooms/${roomId}/createdAt`), serverTimestamp());
 
-    // If this tab disappears before/after pairing, remove the whole
-    // room so the code frees up automatically.
+    // If this tab disappears before pairing, remove the whole room so the name frees up automatically.
     disconnectHandle = onDisconnect(roomRef);
     disconnectHandle.remove();
 
@@ -200,7 +228,7 @@ async function createRoom() {
     $("roomDisplay").hidden = false;
 
     setStatus(
-        `Room ${roomId} created. Waiting for another player...`,
+        `Room ${roomId} is ready. Waiting for another player...`,
         "waiting"
     );
 
@@ -208,68 +236,15 @@ async function createRoom() {
     startRoomListeners();
 }
 
-async function joinRoom() {
-    const requestedRoom =
-        $("roomInput").value.trim().toUpperCase();
-
-    if (!requestedRoom) {
-        setStatus("Enter a room code.", "error");
-        return;
-    }
-
-    const candidateRoomRef =
-        ref(db, `rooms/${requestedRoom}`);
-
-    // There's no "status" field under the rules, so a room being
-    // joinable just means it has a hostId and no guestId yet -- the
-    // guestId transaction below is what actually decides that.
-    const hostSnapshot =
-        await get(ref(db, `rooms/${requestedRoom}/hostId`));
-
-    if (!hostSnapshot.exists()) {
-        setStatus("ROOM NOT FOUND.", "error");
-        return;
-    }
-
-    /*
-     * Atomically claim the guest slot.
-     */
-    const guestRef =
-        ref(db, `rooms/${requestedRoom}/guestId`);
-
-    const transaction =
-        await runTransaction(
-            guestRef,
-            currentGuestId => {
-                if (
-                    currentGuestId === null ||
-                    currentGuestId === undefined
-                ) {
-                    return playerId;
-                }
-
-                return undefined;
-            }
-        );
-
-    if (!transaction.committed) {
-        setStatus(
-            "ROOM FULL — another player got there first.",
-            "error"
-        );
-        return;
-    }
-
-    roomId = requestedRoom;
-    roomRef = candidateRoomRef;
+function becomeGuest(joinedRoomId, hostId, guestRef) {
+    roomId = joinedRoomId;
+    roomRef = ref(db, `rooms/${roomId}`);
     role = "guest";
-    peerPlayerId = hostSnapshot.val();
+    peerPlayerId = hostId;
 
-    signalsRef =
-        ref(db, `rooms/${roomId}/signals/${playerId}`);
+    signalsRef = ref(db, `rooms/${roomId}/signals/${playerId}`);
 
-    // If this tab disappears before pairing finishes, free our guest
-    // slot back up so someone else can join.
+    // If this tab disappears before pairing finishes, free our guest slot so someone else can join.
     disconnectHandle = onDisconnect(guestRef);
     disconnectHandle.remove();
 
@@ -277,12 +252,11 @@ async function joinRoom() {
     $("roomDisplay").hidden = false;
 
     setStatus(
-        "Joined room. Establishing WebRTC...",
+        "Joined room " + roomId + ". Establishing WebRTC...",
         "waiting"
     );
 
     log("ROOM JOINED:", roomId);
-
     startRoomListeners();
 }
 
@@ -295,12 +269,21 @@ function startRoomListeners() {
         const room = snapshot.val();
 
         if (!room) {
-            setStatus("Room no longer exists.", "error");
+            // The host deletes the room the moment the data channel opens. That can reach the guest just before
+            // its own channel reports open, so it is only an error if the two were not already connected.
+            const channelState = networkingcom.dataChannel?.readyState;
+            const pcState = peerConnection?.connectionState;
+            const alreadyConnected =
+                channelState === "open" ||
+                pcState === "connected";
+
+            if (!alreadyConnected)
+                setStatus("Room no longer exists.", "error");
             return;
         }
 
         // Guest already learned peerPlayerId (the hostId) from its
-        // initial get() in joinRoom(); the host has to wait here for
+        // claim of the room in connectRoom(); the host has to wait here for
         // a guestId to show up.
         if (role === "host" && room.guestId && !peerPlayerId)
             peerPlayerId = room.guestId;
@@ -637,51 +620,34 @@ function setupDataChannel(channel) {
  * Shell UI
  * --------------------------------------------------------------- */
 
-$("createButton").onclick =
+function setConnectUiEnabled(enabled) {
+    $("connectButton").disabled = !enabled;
+    $("roomInput").disabled = !enabled;
+}
+
+$("connectButton").onclick =
     async () => {
-
-        $("createButton").disabled = true;
-        $("joinButton").disabled = true;
-
+        setConnectUiEnabled(false);
         try {
-            await createRoom();
+            // on success the box stays locked: one game per page load
+            if (!await connectRoom())
+                setConnectUiEnabled(true);
         } catch (error) {
             console.error(error);
-            log("CREATE ERROR:", error.message);
+            log("CONNECT ERROR:", error.message);
             setStatus(
-                "Create error: " + error.message,
+                "Connect error: " + error.message,
                 "error"
             );
-            $("createButton").disabled = false;
-            $("joinButton").disabled = false;
-        }
-    };
-
-$("joinButton").onclick =
-    async () => {
-
-        $("createButton").disabled = true;
-        $("joinButton").disabled = true;
-
-        try {
-            await joinRoom();
-        } catch (error) {
-            console.error(error);
-            log("JOIN ERROR:", error.message);
-            setStatus(
-                "Join error: " + error.message,
-                "error"
-            );
-            $("createButton").disabled = false;
-            $("joinButton").disabled = false;
+            setConnectUiEnabled(true);
         }
     };
 
 $("roomInput").addEventListener(
     "keydown",
     event => {
-        if (event.key === "Enter")
-            $("joinButton").click();
+        if (event.key === "Enter" && !$("connectButton").disabled)
+            $("connectButton").click();
     }
 );
 
